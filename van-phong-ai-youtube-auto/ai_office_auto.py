@@ -34,6 +34,93 @@ RSS_FEEDS = [
     "https://tuoitre.vn/rss/tin-moi-nhat.rss",
 ]
 
+PREFERRED_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-1.5-flash",
+    "gemini-1.5-pro",
+]
+
+_RESOLVED_MODELS_CACHE: list[str] | None = None
+
+
+def _resolve_available_models(client: genai.Client) -> list[str]:
+    global _RESOLVED_MODELS_CACHE
+    if _RESOLVED_MODELS_CACHE is not None:
+        return _RESOLVED_MODELS_CACHE
+
+    found: list[str] = []
+    try:
+        for m in client.models.list():
+            name = (getattr(m, "name", "") or "").replace("models/", "")
+            methods = (
+                getattr(m, "supported_actions", None)
+                or getattr(m, "supported_generation_methods", None)
+                or []
+            )
+            if not name or "gemini" not in name.lower():
+                continue
+            if methods and "generateContent" not in methods and "generate_content" not in methods:
+                continue
+            if name not in found:
+                found.append(name)
+    except Exception as e:
+        print(f" -> Không liệt kê được danh sách model ({e}), dùng danh sách dự phòng.")
+
+    ordered: list[str] = []
+    for pref in PREFERRED_MODELS:
+        if pref in found and pref not in ordered:
+            ordered.append(pref)
+    for name in found:
+        if "flash" in name.lower() and name not in ordered:
+            ordered.append(name)
+    for name in found:
+        if name not in ordered:
+            ordered.append(name)
+
+    _RESOLVED_MODELS_CACHE = ordered if ordered else PREFERRED_MODELS
+    return _RESOLVED_MODELS_CACHE
+
+
+def _generate_with_fallback(client: genai.Client, prompt: str, config: types.GenerateContentConfig):
+    candidates = _resolve_available_models(client)
+    last_err = None
+    for model_name in candidates:
+        try:
+            res = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=config,
+            )
+            return res, model_name
+        except Exception as e:
+            last_err = e
+            err_str = str(e)
+            if (
+                "404" in err_str
+                or "NOT_FOUND" in err_str
+                or "not found" in err_str.lower()
+                or "not supported" in err_str.lower()
+            ):
+                print(f" -> Model {model_name} không khả dụng, thử model tiếp theo...")
+                continue
+            raise
+    raise last_err
+
+
+def _parse_json_response(raw_text: str) -> dict:
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+    return json.loads(cleaned)
+
+
 # ---------------------------------------------------------------------
 # NHÂN VIÊN 1: NGHIÊN CỨU (RESEARCHER)
 # ---------------------------------------------------------------------
@@ -51,6 +138,7 @@ def agent_researcher() -> list[dict]:
     print(f" -> Đã thu thập {len(items)} chủ đề tiềm năng.")
     return items[:20]
 
+
 # ---------------------------------------------------------------------
 # NHÂN VIÊN 2: TRƯỞNG PHÒNG (EDITOR-IN-CHIEF / PLANNER)
 # ---------------------------------------------------------------------
@@ -60,48 +148,10 @@ def load_history() -> list[str]:
             return json.load(f)
     return []
 
+
 def save_history(history: list[str]):
     with open(HISTORY_FILE, "w", encoding="utf-8") as f:
         json.dump(history[-200:], f, ensure_ascii=False, indent=2)
-
-MODEL_CANDIDATES = [
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
-    "gemini-1.5-flash",
-    "gemini-1.5-pro",
-]
-
-
-def _generate_with_fallback(client: genai.Client, prompt: str, config: types.GenerateContentConfig):
-    last_err = None
-    for model_name in MODEL_CANDIDATES:
-        try:
-            res = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=config,
-            )
-            return res, model_name
-        except Exception as e:
-            last_err = e
-            err_str = str(e)
-            if "404" in err_str or "NOT_FOUND" in err_str or "not found" in err_str.lower() or "not supported" in err_str.lower():
-                print(f" -> Model {model_name} không khả dụng, thử model tiếp theo...")
-                continue
-            raise
-    raise last_err
-
-
-def _parse_json_response(raw_text: str) -> dict:
-    cleaned = (raw_text or "").strip()
-    if cleaned.startswith("```"):
-        lines = cleaned.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        cleaned = "\n".join(lines).strip()
-    return json.loads(cleaned)
 
 
 def agent_manager(client: genai.Client, candidates: list[dict], history: list[str]) -> dict:
@@ -131,6 +181,7 @@ Trả về JSON đúng cấu trúc:
     print(f" -> Trưởng phòng duyệt ({used_model}): {plan['selected_title']}")
     return plan
 
+
 # ---------------------------------------------------------------------
 # NHÂN VIÊN 3: BIÊN KỊCH (SCRIPTWRITER)
 # ---------------------------------------------------------------------
@@ -155,14 +206,15 @@ Trả về JSON đúng cấu trúc:
   ]
 }}
 """
-    res = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
+    res, used_model = _generate_with_fallback(
+        client=client,
+        prompt=prompt,
         config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.7),
     )
-    script = json.loads(res.text)
-    print(f" -> Đã viết xong {len(script['scenes'])} phân cảnh.")
+    script = _parse_json_response(res.text)
+    print(f" -> Đã viết xong {len(script['scenes'])} phân cảnh (dùng {used_model}).")
     return script
+
 
 # ---------------------------------------------------------------------
 # NHÂN VIÊN 4: BIÊN TẬP (TTS + STOCK VIDEO + FFMPEG EDITOR)
@@ -170,6 +222,7 @@ Trả về JSON đúng cấu trúc:
 async def generate_tts(text: str, out_mp3: str):
     communicate = edge_tts.Communicate(text, voice="vi-VN-NamMinhNeural", rate="+8%")
     await communicate.save(out_mp3)
+
 
 def get_audio_duration(path: str) -> float:
     cmd = [
@@ -179,11 +232,12 @@ def get_audio_duration(path: str) -> float:
     out = subprocess.check_output(cmd).decode().strip()
     return float(out)
 
+
 def download_pexels_video(query: str, out_mp4: str) -> bool:
     if not PEXELS_API_KEY:
         return False
     headers = {"Authorization": PEXELS_API_KEY}
-    url = f"https://api.pexels.com/videos/search?query={requests.utils.quote(query)}&orientation=portrait&per_page=5"
+    url = f"[https://api.pexels.com/videos/search?query=](https://api.pexels.com/videos/search?query=){requests.utils.quote(query)}&orientation=portrait&per_page=5"
     r = requests.get(url, headers=headers, timeout=20)
     if r.status_code != 200:
         return False
@@ -200,6 +254,7 @@ def download_pexels_video(query: str, out_mp4: str) -> bool:
         f.write(vdata)
     return True
 
+
 def make_fallback_clip(duration: float, out_mp4: str, color: str = "0x111827"):
     cmd = [
         "ffmpeg", "-y", "-f", "lavfi",
@@ -207,6 +262,7 @@ def make_fallback_clip(duration: float, out_mp4: str, color: str = "0x111827"):
         "-c:v", "libx264", "-pix_fmt", "yuv420p", out_mp4
     ]
     subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
 
 def agent_editor(script: dict) -> str:
     print("[4/5] Nhân viên Biên tập: Đang thu âm TTS, tải cảnh & dựng FFmpeg...")
@@ -223,7 +279,6 @@ def agent_editor(script: dict) -> str:
         if not ok:
             make_fallback_clip(dur, raw_mp4)
 
-        # Cắt/lặp video vừa khít giọng đọc, chuẩn hóa 1080x1920 30fps
         cmd = [
             "ffmpeg", "-y",
             "-stream_loop", "-1", "-i", raw_mp4,
@@ -252,6 +307,7 @@ def agent_editor(script: dict) -> str:
     print(f" -> Đã xuất video hoàn chỉnh: {final_mp4}")
     return final_mp4
 
+
 # ---------------------------------------------------------------------
 # NHÂN VIÊN 5: CẮM KÊNH (YOUTUBE DATA API PUBLISHER)
 # ---------------------------------------------------------------------
@@ -264,10 +320,10 @@ def agent_publisher(video_path: str, script: dict):
     creds = Credentials(
         token=None,
         refresh_token=YT_REFRESH_TOKEN,
-        token_uri="https://oauth2.googleapis.com/token",
+        token_uri="[https://oauth2.googleapis.com/token](https://oauth2.googleapis.com/token)",
         client_id=YT_CLIENT_ID,
         client_secret=YT_CLIENT_SECRET,
-        scopes=["https://www.googleapis.com/auth/youtube.upload"],
+        scopes=["[https://www.googleapis.com/auth/youtube.upload](https://www.googleapis.com/auth/youtube.upload)"],
     )
     youtube = build("youtube", "v3", credentials=creds)
 
@@ -279,7 +335,7 @@ def agent_publisher(video_path: str, script: dict):
             "categoryId": "22",
         },
         "status": {
-            "privacyStatus": "public",  # Đổi thành "private" nếu muốn duyệt tay trước khi công khai
+            "privacyStatus": "public",
             "selfDeclaredMadeForKids": False,
         },
     }
@@ -290,6 +346,7 @@ def agent_publisher(video_path: str, script: dict):
     while response is None:
         _, response = req.next_chunk()
     print(f" -> ĐĂNG THÀNH CÔNG! Video ID: {response.get('id')}")
+
 
 def main():
     if not GEMINI_API_KEY:
@@ -306,6 +363,7 @@ def main():
     history.append(plan["topic_key"])
     save_history(history)
     print("=== HOÀN TẤT CA LÀM VIỆC CỦA VĂN PHÒNG AI ===")
+
 
 if __name__ == "__main__":
     main()
