@@ -343,21 +343,31 @@ def agent_editor(script: dict) -> str:
 # ---------------------------------------------------------------------
 # NHÂN VIÊN 5: CẮM KÊNH (YOUTUBE DATA API PUBLISHER)
 # ---------------------------------------------------------------------
+
 def agent_publisher(video_path: str, script: dict):
     print("[5/5] Nhân viên Cắm kênh: Đang tải video lên YouTube...")
+
     if not (YT_CLIENT_ID and YT_CLIENT_SECRET and YT_REFRESH_TOKEN):
-        print(" -> Chưa cấu hình YouTube OAuth Secrets. Bỏ qua bước upload, video đã lưu ở output/final_short.mp4")
+        print(" -> Chưa cấu hình YouTube OAuth Secrets.")
+        print(" -> Video đã lưu ở output/final_short.mp4")
         return
 
     creds = Credentials(
         token=None,
         refresh_token=YT_REFRESH_TOKEN,
-        token_uri="[https://oauth2.googleapis.com/token](https://oauth2.googleapis.com/token)",
+        token_uri="https://oauth2.googleapis.com/token",
         client_id=YT_CLIENT_ID,
         client_secret=YT_CLIENT_SECRET,
-        scopes=["[https://www.googleapis.com/auth/youtube.upload](https://www.googleapis.com/auth/youtube.upload)"],
+        scopes=[
+            "https://www.googleapis.com/auth/youtube.upload"
+        ],
     )
-    youtube = build("youtube", "v3", credentials=creds)
+
+    youtube = build(
+        "youtube",
+        "v3",
+        credentials=creds
+    )
 
     body = {
         "snippet": {
@@ -372,12 +382,36 @@ def agent_publisher(video_path: str, script: dict):
         },
     }
 
-    media = MediaFileUpload(video_path, chunksize=-1, resumable=True, mimetype="video/mp4")
-    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    media = MediaFileUpload(
+        video_path,
+        chunksize=8 * 1024 * 1024,
+        resumable=True,
+        mimetype="video/mp4"
+    )
+
+    req = youtube.videos().insert(
+        part="snippet,status",
+        body=body,
+        media_body=media
+    )
+
     response = None
+
     while response is None:
-        _, response = req.next_chunk()
-    print(f" -> ĐĂNG THÀNH CÔNG! Video ID: {response.get('id')}")
+        status, response = req.next_chunk()
+
+        if status:
+            print(
+                f" -> Đang tải video: {int(status.progress() * 100)}%"
+            )
+
+    print(
+        f" -> ĐĂNG THÀNH CÔNG! Video ID: {response.get('id')}"
+    )
+    print(
+        f" -> Link video: https://www.youtube.com/watch?v={response.get('id')}"
+    )
+
 
 
 def main():
