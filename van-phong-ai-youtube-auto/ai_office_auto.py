@@ -99,29 +99,45 @@ def _resolve_available_models(client: genai.Client) -> list[str]:
     return _RESOLVED_MODELS_CACHE
 
 
+def _is_retryable_model_error(err_str: str) -> bool:
+    low = err_str.lower()
+    retry_tokens = (
+        "404",
+        "not_found",
+        "not found",
+        "not supported",
+        "503",
+        "unavailable",
+        "high demand",
+        "429",
+        "resource_exhausted",
+        "quota",
+    )
+    return any(tok in low for tok in retry_tokens)
+
+
 def _generate_with_fallback(client: genai.Client, prompt: str, config: types.GenerateContentConfig):
     candidates = _resolve_available_models(client)
     last_err = None
     for model_name in candidates:
-        try:
-            res = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=config,
-            )
-            return res, model_name
-        except Exception as e:
-            last_err = e
-            err_str = str(e)
-            if (
-                "404" in err_str
-                or "NOT_FOUND" in err_str
-                or "not found" in err_str.lower()
-                or "not supported" in err_str.lower()
-            ):
-                print(f" -> Model {model_name} không khả dụng, thử model tiếp theo...")
-                continue
-            raise
+        for attempt in range(2):
+            try:
+                res = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=config,
+                )
+                return res, model_name
+            except Exception as e:
+                last_err = e
+                err_str = str(e)
+                if not _is_retryable_model_error(err_str):
+                    raise
+                if ("503" in err_str or "UNAVAILABLE" in err_str) and attempt == 0:
+                    time.sleep(2)
+                    continue
+                print(f" -> Model {model_name} gặp lỗi/quá tải, thử model tiếp theo...")
+                break
     raise last_err
 
 
