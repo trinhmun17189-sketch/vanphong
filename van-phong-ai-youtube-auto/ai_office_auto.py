@@ -64,6 +64,46 @@ def save_history(history: list[str]):
     with open(HISTORY_FILE, "w", encoding="utf-8") as f:
         json.dump(history[-200:], f, ensure_ascii=False, indent=2)
 
+MODEL_CANDIDATES = [
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-1.5-flash",
+    "gemini-1.5-pro",
+]
+
+
+def _generate_with_fallback(client: genai.Client, prompt: str, config: types.GenerateContentConfig):
+    last_err = None
+    for model_name in MODEL_CANDIDATES:
+        try:
+            res = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=config,
+            )
+            return res, model_name
+        except Exception as e:
+            last_err = e
+            err_str = str(e)
+            if "404" in err_str or "NOT_FOUND" in err_str or "not found" in err_str.lower() or "not supported" in err_str.lower():
+                print(f" -> Model {model_name} không khả dụng, thử model tiếp theo...")
+                continue
+            raise
+    raise last_err
+
+
+def _parse_json_response(raw_text: str) -> dict:
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+    return json.loads(cleaned)
+
+
 def agent_manager(client: genai.Client, candidates: list[dict], history: list[str]) -> dict:
     print("[2/5] Nhân viên Trưởng phòng: Đang lọc trùng & duyệt đề tài...")
     prompt = f"""
@@ -82,13 +122,13 @@ Trả về JSON đúng cấu trúc:
   "angle": "Góc khai thác cuốn hút trong 45-55 giây"
 }}
 """
-    res = client.models.generate_content(
-        model="gemini-3.0-flash",
-        contents=prompt,
+    res, used_model = _generate_with_fallback(
+        client=client,
+        prompt=prompt,
         config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.5),
     )
-    plan = json.loads(res.text)
-    print(f" -> Trưởng phòng duyệt: {plan['selected_title']}")
+    plan = _parse_json_response(res.text)
+    print(f" -> Trưởng phòng duyệt ({used_model}): {plan['selected_title']}")
     return plan
 
 # ---------------------------------------------------------------------
