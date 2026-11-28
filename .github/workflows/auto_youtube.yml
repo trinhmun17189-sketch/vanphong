@@ -1,0 +1,52 @@
+name: Van Phong AI YouTube Auto
+
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-ai-office:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tai ma nguon
+        uses: actions/checkout@v4
+
+      - name: Cai dat Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cai dat FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Cai dat thu vien Python
+        run: pip install -r van-phong-ai-youtube-auto/requirements.txt
+
+      - name: Chay 5 nhan vien AI
+        working-directory: van-phong-ai-youtube-auto
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: python ai_office_auto.py
+
+      - name: Luu lich su chu de da dang
+        run: |
+          git config user.name "AI Office Bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add van-phong-ai-youtube-auto/posted_topics.json
+          git diff --staged --quiet || git commit -m "Update posted topics history"
+          git push
+
+      - name: Luu ban sao video
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-short-${{ github.run_number }}
+          path: van-phong-ai-youtube-auto/output/final_short.mp4
+          retention-days: 7
