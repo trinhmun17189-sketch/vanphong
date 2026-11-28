@@ -45,6 +45,18 @@ PREFERRED_MODELS = [
 _RESOLVED_MODELS_CACHE: list[str] | None = None
 
 
+BLOCKED_MODEL_KEYWORDS = (
+    "image",
+    "imagen",
+    "veo",
+    "audio",
+    "tts",
+    "embedding",
+    "live",
+    "aqa",
+)
+
+
 def _resolve_available_models(client: genai.Client) -> list[str]:
     global _RESOLVED_MODELS_CACHE
     if _RESOLVED_MODELS_CACHE is not None:
@@ -54,12 +66,15 @@ def _resolve_available_models(client: genai.Client) -> list[str]:
     try:
         for m in client.models.list():
             name = (getattr(m, "name", "") or "").replace("models/", "")
+            low = name.lower()
             methods = (
                 getattr(m, "supported_actions", None)
                 or getattr(m, "supported_generation_methods", None)
                 or []
             )
-            if not name or "gemini" not in name.lower():
+            if not name or "gemini" not in low:
+                continue
+            if any(k in low for k in BLOCKED_MODEL_KEYWORDS):
                 continue
             if methods and "generateContent" not in methods and "generate_content" not in methods:
                 continue
@@ -80,6 +95,7 @@ def _resolve_available_models(client: genai.Client) -> list[str]:
             ordered.append(name)
 
     _RESOLVED_MODELS_CACHE = ordered if ordered else PREFERRED_MODELS
+    print(f" -> Danh sách model text khả dụng: {_RESOLVED_MODELS_CACHE}")
     return _RESOLVED_MODELS_CACHE
 
 
