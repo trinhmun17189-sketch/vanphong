@@ -26,7 +26,11 @@ SEARCH_TOPICS = [
 ]
 
 VOICE_NAME = "vi-VN-NamMinhNeural"  # Giọng nam tiếng Việt
-GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+]
 
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = BASE_DIR / "output"
