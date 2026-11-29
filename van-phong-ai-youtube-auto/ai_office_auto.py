@@ -4,6 +4,7 @@ import os
 import random
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -16,17 +17,25 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-# ================= CẤU HÌNH VIDEO 3 PHÚT + XU HƯỚNG 2026 =================
-SEARCH_TOPICS = [
-    "animation 2026",
-    "cartoon 2026",
-    "3d animation viral",
-    "stickman fight animation",
-    "anime action short",
-    "funny animation viral",
+# ================= CẤU HÌNH HOẠT HÌNH KỂ CHUYỆN 3 PHÚT =================
+STORY_THEMES = [
+    "Lão già keo kiệt và bài học nhớ đời ở làng quê",
+    "Ông hàng xóm hay soi mói gặp cao thủ trị tật xấu",
+    "Chàng trai thích sĩ diện đi ăn cỗ làng và cái kết",
+    "Bà chủ tiệm tạp hóa tính toán từng đồng gặp khách lầy",
+    "Hai ông bạn thân thi nhau khoe của và màn bẽ mặt",
+    "Cậu thanh niên lười biếng thử làm giàu sau một đêm",
 ]
 
-MAX_VIDEO_SECONDS = 179.0  # Tối đa 3 phút (179s chuẩn Shorts)
+# Khóa phong cách vẽ giống hệt hoạt hình 2D người hạt đậu làng quê Việt Nam
+STYLE_PROMPT = (
+    "2D flat cartoon animation style, funny pill-shaped bean characters with thin black stick arms and legs, "
+    "simple oval heads with exaggerated comedic facial expressions, Vietnamese rural village background with "
+    "red brick gate, rice paddies, green trees, warm sunny daylight, clean cartoon outlines, vertical 9:16 frame, "
+    "no text, no words, no letters, no watermark"
+)
+
+MAX_VIDEO_SECONDS = 178.0  # Tối đa 3 phút chuẩn YouTube Shorts
 VOICE_NAME = "vi-VN-NamMinhNeural"  # Giọng nam tiếng Việt
 GEMINI_MODELS = [
     "gemini-3.8-flash",
@@ -36,14 +45,16 @@ GEMINI_MODELS = [
 
 BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = BASE_DIR / "output"
+SCENES_DIR = OUTPUT_DIR / "scenes"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+SCENES_DIR.mkdir(parents=True, exist_ok=True)
+
 POSTED_FILE = BASE_DIR / "posted_topics.json"
-RAW_VIDEO = OUTPUT_DIR / "raw_short.mp4"
-VOICE_FILE = OUTPUT_DIR / "voice.mp3"
+SUBTITLE_FILE = OUTPUT_DIR / "subtitles.ass"
 FINAL_VIDEO = OUTPUT_DIR / "final_short.mp4"
 
 
-def load_posted_ids() -> list[str]:
+def load_posted_topics() -> list[str]:
     if not POSTED_FILE.exists():
         return []
     try:
@@ -53,198 +64,101 @@ def load_posted_ids() -> list[str]:
         return []
 
 
-def save_posted_id(video_id: str) -> None:
-    posted = load_posted_ids()
-    if video_id not in posted:
-        posted.append(video_id)
+def save_posted_topic(topic_id: str) -> None:
+    posted = load_posted_topics()
+    if topic_id not in posted:
+        posted.append(topic_id)
     POSTED_FILE.write_text(
         json.dumps(posted, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
 
 
-def _download_file(url: str, dest: Path) -> bool:
-    if dest.exists():
-        dest.unlink()
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as f:
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            f.write(chunk)
-    return dest.exists() and dest.stat().st_size > 100_000
+def get_fallback_story(theme: str) -> dict:
+    """Kịch bản dự phòng 12 cảnh (~2.5 - 3 phút) nếu Gemini API gặp sự cố."""
+    return {
+        "title": f"{theme[:55]} #shorts",
+        "description": f"Câu chuyện hoạt hình hài hước: {theme}.\n#shorts #hoathinh #kechuyen #xuhuong2026",
+        "tags": ["shorts", "hoathinh", "kechuyen", "haihuoc", "xuhuong2026", "viral"],
+        "scenes": [
+            {
+                "text": "Ở cuối xóm nhỏ có một lão già nổi tiếng keo kiệt nhất vùng, đến hạt muối rơi xuống đất lão cũng nhặt lên cất.",
+                "image_prompt": "grumpy old man pill character wearing green cap standing proudly in front of brick village gate",
+            },
+            {
+                "text": "Mỗi lần có người đi ngang qua nhà, lão lại nheo mắt nhìn chằm chằm xem họ có dẫm lên ngọn cỏ nào không.",
+                "image_prompt": "woman pill character walking past brick gate looking annoyed while grumpy old man glares at her",
+            },
+            {
+                "text": "Hôm ấy trời nắng chang chang, có anh thanh niên đi giao hàng ghé xin lão một ca nước lã uống cho đỡ khát.",
+                "image_prompt": "young delivery man pill character sweating under bright sun asking grumpy old man for water at gate",
+            },
+            {
+                "text": "Lão già xua tay ngay lập tức, bảo nước giếng nhà lão phải bơm tốn điện nên muốn uống thì trả hai nghìn đồng.",
+                "image_prompt": "grumpy old man pill character waving hand angrily holding up two fingers, delivery man shocked",
+            },
+            {
+                "text": "Anh giao hàng nghe xong chỉ cười trừ rồi lặng lẽ quay đi, nhưng trong bụng đã nghĩ ra một kế hoạch cực hay.",
+                "image_prompt": "delivery man pill character walking away with a clever smirk on rural village dirt road",
+            },
+            {
+                "text": "Chiều hôm sau, cả xóm bỗng xôn xao vì thấy anh giao hàng dựng một cái bàn nhỏ ngay trước cổng nhà lão già.",
+                "image_prompt": "crowds of funny pill villagers gathering around a small table in front of the old man brick gate",
+            },
+            {
+                "text": "Trên bàn đặt một bình trà đá mát lạnh miễn phí, ai đi qua cũng được rót uống thoải mái không tốn một xu.",
+                "image_prompt": "pill villagers happily drinking iced tea from a big jug on a table under a green tree",
+            },
+            {
+                "text": "Lão già đứng trong sân ngó ra thấy bà con khen nức nở, mặt lão đỏ bừng lên vì vừa tức vừa tiếc.",
+                "image_prompt": "old man pill character peeking over brick wall with red angry jealous face",
+            },
+            {
+                "text": "Thấy trời quá nóng mà trà lại miễn phí, lão liền lén cầm cái ca to nhất nhà chạy ra định múc đầy mang về.",
+                "image_prompt": "old man pill character sneaking out with a giant bucket smiling greedily toward the tea table",
+            },
+            {
+                "text": "Nào ngờ vừa thò tay vào, anh giao hàng liền cười tươi bảo trà này miễn phí cho người biết chia sẻ, còn ai keo kiệt thì tính gấp mười.",
+                "image_prompt": "delivery man pill character smiling and pointing at a funny sign while old man freezes in shock",
+            },
+            {
+                "text": "Cả xóm nghe xong cười ồ lên, lão già ngại quá chỉ biết ôm cái ca trống rỗng chạy thẳng một mạch vào nhà đóng chặt cổng.",
+                "image_prompt": "pill villagers laughing loudly while embarrassed old man runs back into his brick gate",
+            },
+            {
+                "text": "Từ hôm đó trở đi, lão già bỏ hẳn tính keo kiệt và còn tự đặt một bình nước mát trước cửa cho bà con đi đường. Bạn thấy cái kết này có hả dạ không?",
+                "image_prompt": "old man pill character smiling warmly offering water to happy villagers at the brick gate at sunset",
+            },
+        ],
+    }
 
 
-def fetch_from_pexels(topic: str, posted_ids: set[str]) -> dict | None:
-    """Lấy video từ Pexels API nếu có PEXELS_API_KEY."""
-    api_key = os.getenv("PEXELS_API_KEY", "").strip()
-    if not api_key:
-        return None
+def generate_story_script() -> dict:
+    """Dùng Gemini viết kịch bản hoạt hình kể chuyện 12-14 cảnh (~3 phút)."""
+    theme = random.choice(STORY_THEMES)
+    print(f"[1/5] Đang viết kịch bản hoạt hình 3 phút chủ đề: {theme}", flush=True)
 
-    q = urllib.parse.quote(topic)
-    url = f"https://api.pexels.com/videos/search?query={q}&per_page=15"
-    req = urllib.request.Request(url, headers={"Authorization": api_key})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-
-    videos = payload.get("videos", [])
-    random.shuffle(videos)
-
-    for v in videos:
-        vid = f"pexels_{v.get('id')}"
-        if vid in posted_ids:
-            continue
-        files = v.get("video_files", [])
-        mp4_files = [
-            f for f in files
-            if f.get("file_type") == "video/mp4" and f.get("link")
-        ]
-        mp4_files.sort(key=lambda x: abs((x.get("height") or 1280) - 1280))
-        if not mp4_files:
-            continue
-
-        chosen_url = mp4_files[0]["link"]
-        if _download_file(chosen_url, RAW_VIDEO):
-            return {
-                "id": vid,
-                "title": f"{topic.title()} #{v.get('id')}",
-                "url": v.get("url", chosen_url),
-            }
-    return None
-
-
-def _search_archive_docs(query_str: str) -> list[dict]:
-    q = urllib.parse.quote(query_str)
-    # Ưu tiên sắp xếp theo lượt tải (xu hướng) và mới nhất
-    api_url = (
-        f"https://archive.org/advancedsearch.php?q={q}"
-        "&fl[]=identifier&fl[]=title"
-        "&sort[]=downloads+desc"
-        "&rows=20&page=1&output=json"
-    )
-    req = urllib.request.Request(
-        api_url,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; AI-Shorts-Bot/1.0)"},
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    return data.get("response", {}).get("docs", [])
-
-
-def fetch_from_archive(topic: str, posted_ids: set[str]) -> dict | None:
-    """Tìm clip hoạt hình xu hướng năm 2026 (có âm thanh gốc) trên Internet Archive."""
-    # Bước 1: Ưu tiên tìm video đăng năm 2026
-    docs = _search_archive_docs(
-        f"({topic}) AND mediatype:movies AND format:MPEG4 AND year:2026"
-    )
-    # Bước 2: Nếu chủ đề đó ít video 2026 thì mở rộng sang 2025-2026 / phổ biến nhất
-    if not docs:
-        docs = _search_archive_docs(
-            f"({topic}) AND mediatype:movies AND format:MPEG4"
-        )
-
-    random.shuffle(docs)
-
-    for doc in docs:
-        ident = doc.get("identifier")
-        if not ident:
-            continue
-        vid = f"ia_{ident}"
-        if vid in posted_ids:
-            continue
-
-        meta_url = f"https://archive.org/metadata/{urllib.parse.quote(ident)}"
-        m_req = urllib.request.Request(
-            meta_url,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; AI-Shorts-Bot/1.0)"},
-        )
-        try:
-            with urllib.request.urlopen(m_req, timeout=30) as m_resp:
-                meta = json.loads(m_resp.read().decode("utf-8"))
-        except Exception:
-            continue
-
-        mp4_candidates = []
-        for f_info in meta.get("files", []):
-            name = f_info.get("name", "")
-            size = int(f_info.get("size") or 0)
-            # Nâng giới hạn lên 120MB để lấy được video dài 3 phút
-            if name.lower().endswith(".mp4") and 500_000 < size < 120_000_000:
-                mp4_candidates.append(name)
-
-        if not mp4_candidates:
-            continue
-
-        chosen_file = random.choice(mp4_candidates)
-        dl_url = f"https://archive.org/download/{urllib.parse.quote(ident)}/{urllib.parse.quote(chosen_file)}"
-        try:
-            if _download_file(dl_url, RAW_VIDEO):
-                title = doc.get("title") or ident
-                if isinstance(title, list):
-                    title = title[0]
-                return {
-                    "id": vid,
-                    "title": str(title),
-                    "url": dl_url,
-                }
-        except Exception:
-            continue
-
-    return None
-
-
-def fetch_latest_short() -> dict:
-    """Tự động tìm và tải 1 clip hoạt hình xu hướng 2026."""
-    posted_ids = set(load_posted_ids())
-    topics = SEARCH_TOPICS.copy()
-    random.shuffle(topics)
-
-    for topic in topics:
-        print(f"[1/5] Đang tìm clip xu hướng 2026 chủ đề: {topic}", flush=True)
-        try:
-            item = fetch_from_archive(topic, posted_ids)
-            if item:
-                print(f"-> Đã tải hoạt hình (có tiếng gốc): {item['title']}", flush=True)
-                return item
-        except Exception as exc:
-            print(f"-> Nguồn Archive tạm bận ({exc}), thử Pexels...", flush=True)
-
-        try:
-            item = fetch_from_pexels(topic, posted_ids)
-            if item:
-                print(f"-> Đã tải từ Pexels: {item['title']}", flush=True)
-                return item
-        except Exception as exc:
-            print(f"-> Pexels chưa dùng được ({exc}), thử chủ đề khác...", flush=True)
-
-    raise RuntimeError("Hiện không tải được video từ các nguồn.")
-
-
-def generate_script_and_metadata(source_title: str) -> dict:
-    """Dùng Gemini viết câu dẫn mở đầu (hook) thật cuốn chỉ dài 5-8 giây."""
-    print("[2/5] Đang tạo câu dẫn mở đầu & tiêu đề xu hướng 2026...", flush=True)
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if api_key:
         try:
             client = genai.Client(
                 api_key=api_key,
-                http_options=types.HttpOptions(timeout=20000),
+                http_options=types.HttpOptions(timeout=30000),
             )
             prompt = f"""
-Bạn là biên tập viên YouTube Shorts hoạt hình tiếng Việt cực bắt trend năm 2026.
-Dựa vào tên clip gốc: "{source_title}"
+Bạn là biên kịch kênh YouTube Shorts hoạt hình kể chuyện hài đời sống Việt Nam (phong cách giống kênh @vinnobrain).
+Hãy viết 1 câu chuyện hoàn chỉnh, có mở đầu thu hút, tình huống cao trào, cú twist hài hước và bài học ở cuối về chủ đề: "{theme}".
 
-Hãy trả về ĐÚNG 1 đối tượng JSON (không thêm markdown ```json) gồm các trường:
-- "title": Tiêu đề YouTube Shorts tiếng Việt thật tò mò, bắt trend 2026, dưới 70 ký tự, có kèm #shorts.
-- "description": Mô tả ngắn 2 dòng tiếng Việt kèm 4 hashtag (#shorts #xuhuong2026 #hoathinh #viral).
-- "tags": Danh sách 6 từ khóa tiếng Việt xu hướng 2026.
-- "narration": CHỈ 1-2 câu dẫn mở đầu thật thu hút, gây tò mò (dài khoảng 15-22 từ, đọc hết trong 5-7 giây đầu tiên rồi nhường lại tiếng gốc của phim). Không dùng emoji hay ký tự đặc biệt.
+Yêu cầu bắt buộc:
+- Trả về ĐÚNG 1 đối tượng JSON (không bọc markdown ```json).
+- Gồm các trường:
+  - "title": Tiêu đề YouTube Shorts tiếng Việt thật tò mò, dưới 65 ký tự, có kèm #shorts.
+  - "description": Mô tả ngắn 2 dòng tiếng Việt kèm hashtag (#shorts #hoathinh #kechuyen #xuhuong2026).
+  - "tags": Mảng 6 từ khóa tiếng Việt.
+  - "scenes": Mảng gồm ĐÚNG 12 cảnh nối tiếp nhau. Tổng lời thoại của 12 cảnh khoảng 380 đến 440 từ tiếng Việt (để khi đọc hết khoảng 2 phút 30 giây đến 2 phút 55 giây).
+  - Mỗi phần tử trong "scenes" gồm:
+    - "text": Lời kể tiếng Việt tự nhiên, hài hước, khoảng 30-38 từ, không dùng emoji hay ký tự đặc biệt.
+    - "image_prompt": Mô tả ngắn bằng tiếng Anh (15-25 từ) hành động và biểu cảm của các nhân vật hạt đậu (pill characters) trong cảnh đó ở làng quê Việt Nam.
 """
             for model_name in GEMINI_MODELS:
                 try:
@@ -257,34 +171,45 @@ Hãy trả về ĐÚNG 1 đối tượng JSON (không thêm markdown ```json) g�
                     if raw_text.startswith("```"):
                         raw_text = raw_text.strip("`").replace("json", "", 1).strip()
                     data = json.loads(raw_text)
-                    if data.get("title") and data.get("narration"):
-                        print(f"-> Thành công với model: {model_name}", flush=True)
+                    if data.get("title") and isinstance(data.get("scenes"), list) and len(data["scenes"]) >= 8:
+                        print(f"-> Đã viết xong kịch bản ({len(data['scenes'])} cảnh) bằng {model_name}", flush=True)
                         return data
                 except Exception as exc:
                     print(f"-> Model '{model_name}' lỗi ({exc}), thử model tiếp...", flush=True)
         except Exception as exc:
-            print(f"-> Gemini gặp sự cố ({exc}), dùng câu dẫn dự phòng.", flush=True)
+            print(f"-> Gemini gặp sự cố ({exc}), dùng kịch bản dự phòng.", flush=True)
 
-    short_topic = source_title[:45].strip() or "Đoạn hoạt hình cực hot 2026"
-    return {
-        "title": f"{short_topic} - Đang gây bão 2026! #shorts",
-        "description": f"Đoạn hoạt hình đang cực hot năm 2026: {short_topic}.\n#shorts #xuhuong2026 #hoathinh #viral",
-        "tags": ["shorts", "xuhuong2026", "hoathinh", "viral", "trend2026", "giaitri"],
-        "narration": "Khoan đã, đừng lướt qua! Xem ngay đoạn hoạt hình đang cực kỳ gây bão năm 2026 này nhé.",
-    }
+    print("-> Sử dụng kịch bản 12 cảnh dự phòng.", flush=True)
+    return get_fallback_story(theme)
+
+
+def download_scene_image(scene_prompt: str, dest: Path, seed: int) -> bool:
+    """Tải ảnh hoạt hình 9:16 đúng phong cách từ Pollinations.ai (miễn phí, không cần key)."""
+    full_prompt = f"{STYLE_PROMPT}, {scene_prompt}"
+    encoded = urllib.parse.quote(full_prompt)
+    url = (
+        f"https://image.pollinations.ai/prompt/{encoded}"
+        f"?width=720&height=1280&seed={seed}&nologo=true&model=flux"
+    )
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+    )
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                img_bytes = resp.read()
+            if len(img_bytes) > 15_000:
+                dest.write_bytes(img_bytes)
+                return True
+        except Exception:
+            time.sleep(2)
+    return False
 
 
 async def _make_tts(text: str, out_path: Path) -> None:
-    communicate = edge_tts.Communicate(text, VOICE_NAME, rate="+10%")
+    communicate = edge_tts.Communicate(text, VOICE_NAME, rate="+6%")
     await communicate.save(str(out_path))
-
-
-def create_voiceover(text: str) -> None:
-    print("[3/5] Đang tạo giọng đọc mở đầu tiếng Việt...", flush=True)
-    if VOICE_FILE.exists():
-        VOICE_FILE.unlink()
-    asyncio.run(_make_tts(text, VOICE_FILE))
-    print(f"-> Đã tạo giọng đọc: {VOICE_FILE}", flush=True)
 
 
 def get_media_duration(file_path: Path) -> float:
@@ -299,70 +224,181 @@ def get_media_duration(file_path: Path) -> float:
     return float(res.stdout.strip())
 
 
-def has_audio_stream(file_path: Path) -> bool:
-    cmd = [
-        "ffprobe",
-        "-v", "error",
-        "-select_streams", "a",
-        "-show_entries", "stream=codec_type",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        str(file_path),
+def format_ass_time(seconds: float) -> str:
+    hrs = int(seconds // 3600)
+    mins = int((seconds % 3600) // 60)
+    secs = seconds % 60
+    return f"{hrs}:{mins:02d}:{secs:05.2f}"
+
+
+def split_subtitle_chunks(text: str, max_words: int = 8) -> list[str]:
+    """Chia lời thoại thành từng dòng ngắn 6-8 từ để hiện phụ đề to rõ giữa màn hình."""
+    words = text.strip().split()
+    if not words:
+        return []
+    chunks = []
+    for i in range(0, len(words), max_words):
+        chunks.append(" ".join(words[i:i + max_words]))
+    return chunks
+
+
+def build_scenes_and_subtitles(story: dict) -> tuple[list[dict], float]:
+    """Tạo giọng đọc + vẽ ảnh từng cảnh + xuất file phụ đề chữ trắng viền đen."""
+    print("[2/5] Đang tạo giọng đọc & vẽ ảnh hoạt hình từng cảnh...", flush=True)
+    for old_file in SCENES_DIR.glob("*"):
+        old_file.unlink()
+
+    scenes_data = []
+    ass_lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        "PlayResX: 1080",
+        "PlayResY: 1920",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        # Chữ trắng (&H00FFFFFF), viền đen dày (&H00000000), in đậm, căn giữa dưới giống mẫu
+        "Style: Default,DejaVu Sans,64,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,2,2,60,60,420,1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    return "audio" in (res.stdout or "")
+
+    current_time = 0.0
+    last_good_img: Path | None = None
+    base_seed = random.randint(1000, 99999)
+
+    for idx, scene in enumerate(story["scenes"], start=1):
+        text = scene["text"].strip()
+        img_prompt = scene.get("image_prompt", "funny pill characters talking in Vietnamese village")
+
+        audio_path = SCENES_DIR / f"scene_{idx:02d}.mp3"
+        img_path = SCENES_DIR / f"scene_{idx:02d}.jpg"
+
+        print(f"-> Cảnh {idx}/{len(story['scenes'])}: Đang tạo giọng & vẽ hình...", flush=True)
+        asyncio.run(_make_tts(text, audio_path))
+        dur = get_media_duration(audio_path)
+
+        # Đảm bảo tổng video không vượt quá 178 giây (chuẩn Shorts 3 phút)
+        if current_time + dur > MAX_VIDEO_SECONDS:
+            print(f"-> Đã đạt giới hạn {MAX_VIDEO_SECONDS:.0f}s, dừng thêm cảnh.", flush=True)
+            break
+
+        ok_img = download_scene_image(img_prompt, img_path, seed=base_seed + idx)
+        if ok_img:
+            last_good_img = img_path
+        elif last_good_img and last_good_img.exists():
+            img_path.write_bytes(last_good_img.read_bytes())
+        else:
+            raise RuntimeError(f"Không tải được ảnh AI cho cảnh {idx}.")
+
+        # Chia phụ đề theo tỷ lệ số từ để chữ chạy khớp giọng đọc
+        chunks = split_subtitle_chunks(text, max_words=7)
+        total_words = max(len(text.split()), 1)
+        sub_cursor = current_time
+        for chunk in chunks:
+            chunk_dur = dur * (len(chunk.split()) / total_words)
+            start_str = format_ass_time(sub_cursor)
+            end_str = format_ass_time(sub_cursor + chunk_dur)
+            safe_chunk = chunk.replace("\n", " ").replace("{", "").replace("}", "")
+            ass_lines.append(f"Dialogue: 0,{start_str},{end_str},Default,,0,0,0,,{safe_chunk}")
+            sub_cursor += chunk_dur
+
+        scenes_data.append({
+            "idx": idx,
+            "img": img_path,
+            "audio": audio_path,
+            "duration": dur,
+        })
+        current_time += dur
+
+    SUBTITLE_FILE.write_text("\n".join(ass_lines) + "\n", encoding="utf-8")
+    print(f"-> Hoàn tất {len(scenes_data)} cảnh, tổng thời lượng: {current_time:.1f}s", flush=True)
+    return scenes_data, current_time
 
 
-def render_final_short() -> None:
-    """
-    Dựng video dọc 9:16 (tối đa 3 phút - 179 giây):
-    - Khúc đầu (trong lúc đọc voice): giảm nhỏ tiếng gốc xuống 15%, phát rõ giọng đọc Việt.
-    - Phần còn lại sau khi đọc xong: tự động trả tiếng gốc video lên 100% đến hết video.
-    """
-    print("[4/5] Đang dựng video 9:16 (tối đa 3 phút) + trộn âm thanh gốc...", flush=True)
+def render_final_video(scenes_data: list[dict]) -> None:
+    """Dựng từng cảnh có hiệu ứng zoom mượt, ghép lại và đóng phụ đề."""
+    print("[3/5] Đang tạo chuyển động zoom cho từng cảnh...", flush=True)
+    clip_paths = []
+
+    for item in scenes_data:
+        clip_path = SCENES_DIR / f"clip_{item['idx']:02d}.mp4"
+        dur = item["duration"]
+        frames = max(int(dur * 25), 25)
+
+        # Xen kẽ zoom vào và zoom nhẹ để video sinh động
+        if item["idx"] % 2 == 1:
+            zoom_expr = "min(zoom+0.0006,1.12)"
+        else:
+            zoom_expr = "if(eq(on,1),1.10,max(zoom-0.0005,1.0))"
+
+        vf = (
+            f"scale=1080:1920:force_original_aspect_ratio=increase,"
+            f"crop=1080:1920,"
+            f"zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=25,"
+            f"format=yuv420p"
+        )
+
+        cmd = [
+            "ffmpeg", "-y",
+            "-loop", "1",
+            "-i", str(item["img"]),
+            "-i", str(item["audio"]),
+            "-vf", vf,
+            "-t", f"{dur:.3f}",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-shortest",
+            str(clip_path),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0 or not clip_path.exists():
+            raise RuntimeError(f"Lỗi dựng cảnh {item['idx']}:\n{res.stderr}")
+        clip_paths.append(clip_path)
+
+    print("[4/5] Đang ghép toàn bộ cảnh & đóng phụ đề chữ trắng viền đen...", flush=True)
+    concat_file = SCENES_DIR / "concat.txt"
+    concat_file.write_text(
+        "\n".join(f"file '{p.resolve()}'" for p in clip_paths) + "\n",
+        encoding="utf-8",
+    )
+
+    merged_raw = OUTPUT_DIR / "merged_no_sub.mp4"
+    cmd_concat = [
+        "ffmpeg", "-y",
+        "-f", "concat",
+        "-safe", "0",
+        "-i", str(concat_file),
+        "-c", "copy",
+        str(merged_raw),
+    ]
+    res_c = subprocess.run(cmd_concat, capture_output=True, text=True, check=False)
+    if res_c.returncode != 0 or not merged_raw.exists():
+        raise RuntimeError(f"Lỗi ghép cảnh:\n{res_c.stderr}")
+
     if FINAL_VIDEO.exists():
         FINAL_VIDEO.unlink()
 
-    voice_dur = get_media_duration(VOICE_FILE)
-    raw_dur = get_media_duration(RAW_VIDEO)
-    target_dur = min(max(raw_dur, voice_dur + 2.0), MAX_VIDEO_SECONDS)
-    video_has_audio = has_audio_stream(RAW_VIDEO)
-
-    v_filter = (
-        "[0:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
-        "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1[v]"
-    )
-
-    if video_has_audio:
-        a_filter = (
-            f"[0:a]volume='if(lt(t,{voice_dur:.2f}),0.15,1.0)':eval=frame[orig_a];"
-            "[1:a]volume=1.35[hook_a];"
-            "[orig_a][hook_a]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]"
-        )
-    else:
-        a_filter = "[1:a]volume=1.35,apad[a]"
-
-    filter_complex = f"{v_filter};{a_filter}"
-
-    cmd = [
+    # Đóng phụ đề .ass lên video
+    sub_escaped = str(SUBTITLE_FILE.resolve()).replace("\\", "/").replace(":", "\\:")
+    cmd_sub = [
         "ffmpeg", "-y",
-        "-stream_loop", "-1",
-        "-i", str(RAW_VIDEO),
-        "-i", str(VOICE_FILE),
-        "-filter_complex", filter_complex,
-        "-map", "[v]",
-        "-map", "[a]",
-        "-t", f"{target_dur:.2f}",
+        "-i", str(merged_raw),
+        "-vf", f"ass='{sub_escaped}'",
         "-c:v", "libx264",
         "-preset", "fast",
         "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "192k",
+        "-c:a", "copy",
         str(FINAL_VIDEO),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if res.returncode != 0 or not FINAL_VIDEO.exists():
-        raise RuntimeError(f"Lỗi dựng video FFmpeg:\n{res.stderr}")
-    print(f"-> Đã xuất video hoàn chỉnh ({target_dur:.1f}s): {FINAL_VIDEO}", flush=True)
+    res_s = subprocess.run(cmd_sub, capture_output=True, text=True, check=False)
+    if res_s.returncode != 0 or not FINAL_VIDEO.exists():
+        raise RuntimeError(f"Lỗi đóng phụ đề:\n{res_s.stderr}")
+
+    print(f"-> Đã xuất video hoàn chỉnh: {FINAL_VIDEO}", flush=True)
 
 
 def get_youtube_service():
@@ -394,15 +430,15 @@ def get_youtube_service():
     return build("youtube", "v3", credentials=creds)
 
 
-def upload_to_youtube(meta: dict) -> str:
-    print("[5/5] Đang đăng video lên YouTube Shorts...", flush=True)
+def upload_to_youtube(story: dict) -> str:
+    print("[5/5] Đang đăng video hoạt hình lên YouTube Shorts...", flush=True)
     youtube = get_youtube_service()
 
     body = {
         "snippet": {
-            "title": meta["title"][:100],
-            "description": meta["description"],
-            "tags": meta.get("tags", ["shorts", "xuhuong2026"]),
+            "title": story["title"][:100],
+            "description": story["description"],
+            "tags": story.get("tags", ["shorts", "hoathinh", "kechuyen"]),
             "categoryId": "24",
         },
         "status": {
@@ -428,12 +464,11 @@ def upload_to_youtube(meta: dict) -> str:
 
 
 def main() -> None:
-    video = fetch_latest_short()
-    meta = generate_script_and_metadata(video["title"])
-    create_voiceover(meta["narration"])
-    render_final_short()
-    upload_to_youtube(meta)
-    save_posted_id(video["id"])
+    story = generate_story_script()
+    scenes_data, _ = build_scenes_and_subtitles(story)
+    render_final_video(scenes_data)
+    upload_to_youtube(story)
+    save_posted_topic(story["title"])
     print("HOÀN TẤT TOÀN BỘ QUY TRÌNH!", flush=True)
 
 
