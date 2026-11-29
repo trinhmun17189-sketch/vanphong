@@ -170,7 +170,7 @@ def download_video_5min(video, raw_path, proxy):
             "--js-runtimes", "node",
             *cookie_args,
             "--download-sections", f"*0-{DURATION_SECONDS}",
-            "-f", "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
+            "-f", "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
             "--merge-output-format", "mp4",
             "-o", raw_path,
             url,
@@ -268,14 +268,14 @@ def edit_video_5min(raw_path, voice_path, final_path):
         "-i", voice_path,
         "-t", str(DURATION_SECONDS),
         "-filter_complex",
-        "[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,eq=contrast=1.03:saturation=1.05[v];"
+        "[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,unsharp=5:5:0.5:5:5:0.0,eq=contrast=1.04:saturation=1.06[v];"
         "[0:a]volume=0.85[a0];"
         "[1:a]volume=1.6[a1];"
         "[a0][a1]amix=inputs=2:duration=first:dropout_transition=2[a]",
         "-map", "[v]",
         "-map", "[a]",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-c:a", "aac", "-b:a", "128k",
+        "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "192k",
         "-movflags", "+faststart",
         final_path,
     ]
