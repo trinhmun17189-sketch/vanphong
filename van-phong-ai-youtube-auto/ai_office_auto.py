@@ -28,8 +28,16 @@ FALLBACK_CHANNELS = [
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 
+def setup_cookies():
+    """Xuất secret YT_COOKIES ra file cookies.txt nếu có."""
+    yt_cookies = (os.environ.get("YT_COOKIES") or "").strip()
+    if yt_cookies:
+        with open("cookies.txt", "w", encoding="utf-8") as f:
+            f.write(yt_cookies.replace("\r\n", "\n"))
+
+
 def clean_proxy(raw_proxy):
-    """Làm sạch tuyệt đối chuỗi proxy (xóa khoảng trắng, xuống dòng, dấu nháy thừa)."""
+    """Làm sạch tuyệt đối chuỗi proxy."""
     if not raw_proxy:
         return ""
     cleaned = re.sub(r"[\r\n\t\"']", "", raw_proxy).strip().rstrip("/")
@@ -129,11 +137,49 @@ def download_video_5min(video, raw_path, proxy):
     if os.path.exists(raw_path):
         os.remove(raw_path)
 
+    has_cookies = os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 100
+    cookie_args = ["--cookies", "cookies.txt"] if has_cookies else []
+    proxy_args = ["--proxy", proxy] if proxy else []
+
+    # 1. Ưu tiên dùng cookies.txt + client web
+    if has_cookies:
+        print(">> [1/3] Đang tải bằng yt-dlp + cookies.txt (client=web)...")
+        cmd_cookies = [
+            "yt-dlp",
+            *cookie_args,
+            "--extractor-args", "youtube:player_client=web",
+            "--download-sections", f"*0-{DURATION_SECONDS}",
+            "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
+            "--merge-output-format", "mp4",
+            "-o", raw_path,
+            url,
+        ]
+        if subprocess.run(cmd_cookies).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
+            return True
+
+    # 2. Thử dùng cookies.txt + proxy
+    if has_cookies and proxy:
+        print(f">> [2/3] Đang tải bằng yt-dlp + cookies.txt + proxy ({proxy.split('@')[-1]})...")
+        cmd_both = [
+            "yt-dlp",
+            *cookie_args,
+            *proxy_args,
+            "--extractor-args", "youtube:player_client=web,mweb",
+            "--download-sections", f"*0-{DURATION_SECONDS}",
+            "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
+            "--merge-output-format", "mp4",
+            "-o", raw_path,
+            url,
+        ]
+        if subprocess.run(cmd_both).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
+            return True
+
+    # 3. Dự phòng proxy không cookies
     if proxy:
-        print(f">> Đang tải video qua proxy ({proxy.split('@')[-1]})...")
+        print(f">> [3/3] Đang tải qua proxy ({proxy.split('@')[-1]})...")
         cmd_proxy = [
             "yt-dlp",
-            "--proxy", proxy,
+            *proxy_args,
             "--extractor-args", "youtube:player_client=android_vr,ios,web",
             "--download-sections", f"*0-{DURATION_SECONDS}",
             "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
@@ -143,19 +189,6 @@ def download_video_5min(video, raw_path, proxy):
         ]
         if subprocess.run(cmd_proxy).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
             return True
-
-    print(">> Thử tải bằng yt-dlp (mweb/web_safari)...")
-    cmd_direct = [
-        "yt-dlp",
-        "--extractor-args", "youtube:player_client=mweb,web_safari",
-        "--download-sections", f"*0-{DURATION_SECONDS}",
-        "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
-        "--merge-output-format", "mp4",
-        "-o", raw_path,
-        url,
-    ]
-    if subprocess.run(cmd_direct).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
-        return True
 
     return False
 
@@ -252,6 +285,7 @@ def upload_to_youtube(youtube, video_path, meta):
 
 
 def main():
+    setup_cookies()
     proxy = clean_proxy(os.environ.get("YT_PROXY", ""))
     youtube = get_youtube_service()
 
@@ -271,7 +305,7 @@ def main():
         print("-> Video này bị chặn tải, tự chuyển sang video tiếp theo...")
 
     if not selected_video:
-        raise RuntimeError("Không tải được video nào. Hãy kiểm tra lại secret YT_PROXY.")
+        raise RuntimeError("Không tải được video nào. Hãy kiểm tra lại secret YT_COOKIES hoặc YT_PROXY.")
 
     print("3. Đang tạo tiêu đề & lời dẫn AI...")
     meta = generate_metadata_with_gemini(selected_video["title"])
