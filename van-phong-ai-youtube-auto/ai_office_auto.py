@@ -215,7 +215,10 @@ def generate_script_and_metadata(source_title: str) -> dict:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if api_key:
         try:
-            client = genai.Client(api_key=api_key)
+            client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(timeout=20000),
+            )
             prompt = f"""
 Bạn là biên tập viên YouTube Shorts tiếng Việt chuyên làm video giải trí cuốn hút.
 Dựa vào chủ đề/tiêu đề video gốc: "{source_title}"
