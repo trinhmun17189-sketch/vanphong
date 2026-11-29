@@ -1,3 +1,4 @@
+
 name: Van Phong AI YouTube Auto
 
 on:
@@ -11,6 +12,8 @@ permissions:
 jobs:
   run-ai-office:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
+
     steps:
       - name: Tai ma nguon
         uses: actions/checkout@v4
@@ -19,14 +22,29 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: pip
+          cache-dependency-path: van-phong-ai-youtube-auto/requirements.txt
 
-      - name: Cai dat FFmpeg & Font
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+      - name: Cai dat Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Cai dat FFmpeg va Font
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          ffmpeg -version
+          ffprobe -version
+          node --version
 
       - name: Cai dat thu vien Python
+        working-directory: van-phong-ai-youtube-auto
         run: |
-          pip install -r van-phong-ai-youtube-auto/requirements.txt
-          pip install -U yt-dlp
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install --upgrade yt-dlp
+          yt-dlp --version
 
       - name: Chay 5 nhan vien AI
         working-directory: van-phong-ai-youtube-auto
@@ -37,20 +55,34 @@ jobs:
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           YT_COOKIES: ${{ secrets.YT_COOKIES }}
-        run: python ai_office_auto.py
+          PYTHONUNBUFFERED: '1'
+        run: |
+          python -u ai_office_auto.py
 
-      - name: Luu lich su chu de da dang
+      - name: Luu lich su chu de
+        if: success()
+        working-directory: .
         run: |
           git config user.name "AI Office Bot"
           git config user.email "bot@users.noreply.github.com"
           git add van-phong-ai-youtube-auto/posted_topics.json
-          git diff --staged --quiet || git commit -m "Update posted topics history"
+          git diff --cached --quiet || git commit -m "Update posted topics history"
           git push
 
       - name: Luu ban sao video
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: generated-short-${{ github.run_number }}
           path: van-phong-ai-youtube-auto/output/final_short.mp4
+          if-no-files-found: error
           retention-days: 7
-    
+
+      - name: Luu log khi that bai
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-office-error-${{ github.run_number }}
+          path: van-phong-ai-youtube-auto/output/
+          if-no-files-found: ignore
+          retention-days: 7
