@@ -621,57 +621,6 @@ def agent_director(candidates):
 
     return chosen, raw_video, frames
 
-
-if not chosen:
-    raise RuntimeError(
-        "Không có video hợp lệ. "
-        "Hãy thêm video MP4 vào thư mục input."
-    )
-
-    duration = get_duration(raw_video)
-    chosen["duration"] = int(duration)
-
-    frames = []
-
-    for i in range(10):
-        timestamp = max(
-            0.5,
-            duration * (i + 0.5) / 10
-        )
-
-        frame = os.path.join(
-            OUT_DIR,
-            f"frame_{i:02d}.jpg"
-        )
-
-        try:
-            run_command([
-                "ffmpeg", "-y",
-                "-ss", str(timestamp),
-                "-i", raw_video,
-                "-frames:v", "1",
-                "-vf", "scale=640:-1",
-                "-q:v", "4",
-                frame
-            ], 30)
-
-            if os.path.exists(frame):
-                frames.append(frame)
-
-        except Exception:
-            pass
-
-    if not frames:
-        raise RuntimeError(
-            "Không trích xuất được khung hình."
-        )
-
-    print(
-        f" -> Video {duration:.1f}s, "
-        f"có {len(frames)} khung hình."
-    )
-
-    return chosen, raw_video, frames
     # ================= EMPLOYEE 3: SCRIPTWRITER =================
 
 def agent_scriptwriter(client, video_info, frames):
