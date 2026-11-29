@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import subprocess
 import asyncio
@@ -27,6 +28,16 @@ FALLBACK_CHANNELS = [
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 
+def clean_proxy(raw_proxy):
+    """Làm sạch tuyệt đối chuỗi proxy (xóa khoảng trắng, xuống dòng, dấu nháy thừa)."""
+    if not raw_proxy:
+        return ""
+    cleaned = re.sub(r"[\r\n\t\"']", "", raw_proxy).strip().rstrip("/")
+    if cleaned and not cleaned.startswith(("http://", "https://", "socks4://", "socks5://")):
+        cleaned = "http://" + cleaned
+    return cleaned
+
+
 def get_youtube_service():
     creds = None
     for path in ["token.json", "../token.json"]:
@@ -36,9 +47,9 @@ def get_youtube_service():
             break
 
     if creds is None:
-        client_id = os.environ.get("YT_CLIENT_ID") or os.environ.get("YOUTUBE_CLIENT_ID")
-        client_secret = os.environ.get("YT_CLIENT_SECRET") or os.environ.get("YOUTUBE_CLIENT_SECRET")
-        refresh_token = os.environ.get("YT_REFRESH_TOKEN") or os.environ.get("YOUTUBE_REFRESH_TOKEN")
+        client_id = (os.environ.get("YT_CLIENT_ID") or os.environ.get("YOUTUBE_CLIENT_ID") or "").strip()
+        client_secret = (os.environ.get("YT_CLIENT_SECRET") or os.environ.get("YOUTUBE_CLIENT_SECRET") or "").strip()
+        refresh_token = (os.environ.get("YT_REFRESH_TOKEN") or os.environ.get("YOUTUBE_REFRESH_TOKEN") or "").strip()
         if client_id and client_secret and refresh_token:
             creds = Credentials(
                 token=None,
@@ -113,34 +124,33 @@ def get_candidate_videos():
     return candidates
 
 
-def download_video_5min(video, raw_path):
+def download_video_5min(video, raw_path, proxy):
     url = video["url"]
     if os.path.exists(raw_path):
         os.remove(raw_path)
 
-    proxy = os.environ.get("YT_PROXY", "").strip()
-    proxy_args = ["--proxy", proxy] if proxy else []
-
-    # Ưu tiên tải qua Proxy sạch (không bị chặn bot)
     if proxy:
-        print(">> Đang tải video qua YT_PROXY...")
+        print(f">> Đang tải video qua proxy ({proxy.split('@')[-1]})...")
         cmd_proxy = [
             "yt-dlp",
-            *proxy_args,
+            "--proxy", proxy,
             "--extractor-args", "youtube:player_client=android_vr,ios,web",
+            "--download-sections", f"*0-{DURATION_SECONDS}",
             "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
+            "--merge-output-format", "mp4",
             "-o", raw_path,
             url,
         ]
         if subprocess.run(cmd_proxy).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
             return True
 
-    # Dự phòng tải trực tiếp bằng client tv / android_vr
-    print(">> Thử tải trực tiếp bằng yt-dlp (tv/android_vr)...")
+    print(">> Thử tải bằng yt-dlp (mweb/web_safari)...")
     cmd_direct = [
         "yt-dlp",
-        "--extractor-args", "youtube:player_client=tv,android_vr",
+        "--extractor-args", "youtube:player_client=mweb,web_safari",
+        "--download-sections", f"*0-{DURATION_SECONDS}",
         "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
+        "--merge-output-format", "mp4",
         "-o", raw_path,
         url,
     ]
@@ -151,7 +161,7 @@ def download_video_5min(video, raw_path):
 
 
 def generate_metadata_with_gemini(original_title):
-    api_key = os.environ.get("GEMINI_API_KEY")
+    api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     fallback = {
         "title": f"{original_title[:80]} | Bản Cắt 5 Phút Cực Cuốn",
         "description": f"Tổng hợp diễn biến hấp dẫn nhất trong 5 phút từ video đang gây bão: {original_title}\n\n#trending #xuhuong #videohay",
@@ -242,6 +252,7 @@ def upload_to_youtube(youtube, video_path, meta):
 
 
 def main():
+    proxy = clean_proxy(os.environ.get("YT_PROXY", ""))
     youtube = get_youtube_service()
 
     print("1. Đang quét danh sách video xu hướng trên YouTube...")
@@ -254,7 +265,7 @@ def main():
     selected_video = None
     for idx, video in enumerate(candidates[:6], start=1):
         print(f"2. Thử video #{idx}: {video['title']} ({video['url']})")
-        if download_video_5min(video, raw_path):
+        if download_video_5min(video, raw_path, proxy):
             selected_video = video
             break
         print("-> Video này bị chặn tải, tự chuyển sang video tiếp theo...")
