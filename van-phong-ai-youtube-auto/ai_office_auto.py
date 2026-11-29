@@ -211,13 +211,12 @@ def fetch_latest_short() -> dict:
 
 def generate_script_and_metadata(source_title: str) -> dict:
     """Dùng Gemini viết kịch bản lồng tiếng ngắn + tiêu đề/mô tả YouTube Shorts."""
-    print("[2/5] Đang tạo kịch bản & tiêu đề bằng Gemini...")
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise RuntimeError("Thiếu biến môi trường GEMINI_API_KEY.")
-
-    client = genai.Client(api_key=api_key)
-    prompt = f"""
+    print("[2/5] Đang tạo kịch bản & tiêu đề bằng Gemini...", flush=True)
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if api_key:
+        try:
+            client = genai.Client(api_key=api_key)
+            prompt = f"""
 Bạn là biên tập viên YouTube Shorts tiếng Việt chuyên làm video giải trí cuốn hút.
 Dựa vào chủ đề/tiêu đề video gốc: "{source_title}"
 
@@ -227,31 +226,29 @@ Hãy trả về ĐÚNG 1 đối tượng JSON (không thêm markdown ```json) g�
 - "tags": Danh sách 6 từ khóa tiếng Việt.
 - "narration": Lời bình luận lồng tiếng Việt tự nhiên, kịch tính, dài khoảng 35-55 từ (đọc hết trong 15-25 giây), không dùng emoji hay ký tự đặc biệt.
 """
-    response = None
-    last_err = None
-    for model_name in GEMINI_MODELS:
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-            )
-            print(f"-> Dùng model: {model_name}")
-            break
+            for model_name in GEMINI_MODELS:
+                print(f"-> Thử model Gemini: {model_name}", flush=True)
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                )
+                raw_text = (response.text or "").strip()
+                if raw_text.startswith("```"):
+                    raw_text = raw_text.strip("`").replace("json", "", 1).strip()
+                data = json.loads(raw_text)
+                if data.get("title") and data.get("narration"):
+                    print(f"-> Thành công với model: {model_name}", flush=True)
+                    return data
         except Exception as exc:
-            last_err = exc
-            print(f"-> Model '{model_name}' chưa khả dụng, thử model tiếp theo...")
+            print(f"-> Gemini gặp sự cố ({exc}), dùng kịch bản dự phòng để không bị đứng.", flush=True)
 
-    if response is None:
-        raise RuntimeError(f"Không gọi được Gemini API: {last_err}")
-
-    raw_text = (response.text or "").strip()
-    if raw_text.startswith("```"):
-        raw_text = raw_text.strip("`").replace("json", "", 1).strip()
-
-    data = json.loads(raw_text)
-    print(f"-> Tiêu đề mới: {data['title']}")
-    return data
-
+    short_topic = source_title[:45].strip() or "Khoảnh khắc cực cháy"
+    return {
+        "title": f"{short_topic} - Xem ngay kẻo lỡ! #shorts",
+        "description": f"Tổng hợp clip giải trí hấp dẫn: {short_topic}.\n#shorts #viral #giaitri #xuhuong",
+        "tags": ["shorts", "viral", "giaitri", "xuhuong", "clip hay", "thinh hanh"],
+        "narration": "Cảnh quay cực kỳ cuốn hút khiến ai xem cũng phải dán mắt vào màn hình. Theo dõi ngay để không bỏ lỡ những khoảnh khắc đỉnh cao tiếp theo.",
+    }
 
 async def _make_tts(text: str, out_path: Path) -> None:
     communicate = edge_tts.Communicate(text, VOICE_NAME, rate="+8%")
