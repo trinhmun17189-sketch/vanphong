@@ -1,335 +1,288 @@
-import asyncio
-import json
 import os
-import subprocess
 import sys
-import time
-import urllib.parse
-import urllib.request
-from pathlib import Path
-
-import edge_tts
-from google import genai
-from google.genai import types
-from google.auth.transport.requests import Request
+import json
+import subprocess
+import asyncio
+import requests
+from datetime import datetime, timedelta, timezone
 from google.oauth2.credentials import Credentials
+from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-# ================= CẤU HÌNH LẤY VIDEO TỪ THƯ MỤC INPUT/ =================
-MAX_VIDEO_SECONDS = 175.0  # Tối đa ~3 phút chuẩn YouTube Shorts
-VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm"}
-VOICE_NAME = "vi-VN-NamMinhNeural"  # Giọng nam tiếng Việt
-GEMINI_MODELS = [
-    "gemini-3.1-flash-lite",
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-flash",
-]
+# ================== CẤU HÌNH NHANH ==================
+DURATION_SECONDS = 300          # Cắt đúng 5 phút (300 giây)
+REGION_CODE = "VN"              # Xu hướng tại Việt Nam ("US" nếu muốn xu hướng Mỹ)
+SEARCH_QUERY = ""               # Để trống = lấy Top Trending YouTube; điền "stickman animation" nếu chỉ lấy Stickman xu hướng
+PRIVACY_STATUS = "public"       # "public" (công khai) hoặc "unlisted" (không công khai)
+TTS_VOICE = "vi-VN-NamMinhNeural"
+OUTPUT_DIR = "output"
+HISTORY_FILE = "uploaded_ids.txt"
+# ====================================================
 
-BASE_DIR = Path(__file__).resolve().parent
-INPUT_DIR = BASE_DIR / "input"
-OUTPUT_DIR = BASE_DIR / "output"
-INPUT_DIR.mkdir(parents=True, exist_ok=True)
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-POSTED_FILE = BASE_DIR / "posted_topics.json"
-VOICE_FILE = OUTPUT_DIR / "voice.mp3"
-FINAL_VIDEO = OUTPUT_DIR / "final_short.mp4"
-
-
-def load_posted_ids() -> list[str]:
-    if not POSTED_FILE.exists():
-        return []
-    try:
-        data = json.loads(POSTED_FILE.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except Exception:
-        return []
-
-
-def save_posted_id(video_id: str) -> None:
-    posted = load_posted_ids()
-    if video_id not in posted:
-        posted.append(video_id)
-    POSTED_FILE.write_text(
-        json.dumps(posted, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-
-
-def pick_video_from_input() -> dict:
-    """Quét thư mục input/ và chọn 1 video chưa từng đăng."""
-    print(f"[1/5] Đang quét video trong thư mục: {INPUT_DIR}", flush=True)
-    posted_ids = set(load_posted_ids())
-
-    video_files = sorted(
-        p for p in INPUT_DIR.iterdir()
-        if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
-    )
-
-    if not video_files:
-        raise RuntimeError(
-            "Thư mục input/ đang trống! Hãy tải lên ít nhất 1 file video (.mp4) vào van-phong-ai-youtube-auto/input/ rồi chạy lại."
-        )
-
-    for vpath in video_files:
-        vid = f"input_{vpath.name}"
-        if vid in posted_ids:
-            continue
-        clean_title = vpath.stem.replace("_", " ").replace("-", " ").strip()
-        size_mb = vpath.stat().st_size / 1_048_576
-        print(f"-> Đã chọn video: {vpath.name} ({size_mb:.1f} MB)", flush=True)
-        return {
-            "id": vid,
-            "path": vpath,
-            "title": clean_title or "Stickman Action",
-        }
-
-    raise RuntimeError(
-        "Tất cả video trong thư mục input/ đều đã được đăng trước đó. Hãy up thêm video mới vào input/ nhé!"
-    )
-
-
-def generate_hook_and_metadata(source_title: str) -> dict:
-    """Dùng Gemini viết câu dẫn mở đầu (hook) thật cuốn chỉ dài 5-7 giây."""
-    print("[2/5] Đang tạo câu dẫn mở đầu & tiêu đề bằng Gemini...", flush=True)
-    api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if api_key:
-        try:
-            client = genai.Client(
-                api_key=api_key,
-                http_options=types.HttpOptions(timeout=20000),
-            )
-            prompt = f"""
-Bạn là biên tập viên kênh YouTube Shorts hoạt hình người que (Stickman Fight) tiếng Việt.
-Dựa vào tên video gốc: "{source_title}"
-
-Hãy trả về ĐÚNG 1 đối tượng JSON (không thêm markdown ```json) gồm các trường:
-- "title": Tiêu đề YouTube Shorts tiếng Việt thật kịch tính, tò mò, dưới 65 ký tự, có kèm #shorts.
-- "description": Mô tả ngắn 2 dòng tiếng Việt kèm 4 hashtag (#shorts #stickman #hoathinh #xuhuong2026).
-- "tags": Danh sách 6 từ khóa tiếng Việt.
-- "narration": CHỈ 1-2 câu dẫn mở đầu cực cuốn để giữ chân người xem (khoảng 15-22 từ, đọc hết trong 5-7 giây đầu rồi nhường lại toàn bộ tiếng đánh nhau gốc). Không dùng emoji hay ký tự đặc biệt.
-"""
-            for model_name in GEMINI_MODELS:
-                try:
-                    print(f"-> Thử model Gemini: {model_name}", flush=True)
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=prompt,
-                    )
-                    raw_text = (response.text or "").strip()
-                    if raw_text.startswith("```"):
-                        raw_text = raw_text.strip("`").replace("json", "", 1).strip()
-                    data = json.loads(raw_text)
-                    if data.get("title") and data.get("narration"):
-                        print(f"-> Thành công với model: {model_name}", flush=True)
-                        return data
-                except Exception as exc:
-                    print(f"-> Model '{model_name}' lỗi ({exc}), thử model tiếp...", flush=True)
-        except Exception as exc:
-            print(f"-> Gemini gặp sự cố ({exc}), dùng câu dẫn dự phòng.", flush=True)
-
-    return {
-        "title": "Trận chiến người que đỉnh cao không thể rời mắt! #shorts",
-        "description": f"Pha giao tranh Stickman cực cháy: {source_title}.\n#shorts #stickman #hoathinh #xuhuong2026",
-        "tags": ["shorts", "stickman", "hoathinh", "nguoique", "xuhuong2026", "viral"],
-        "narration": "Đừng chớp mắt! Xem ngay màn solo người que cực kỳ mãn nhãn và cái kết không ai ngờ tới.",
-    }
-
-
-async def _edge_tts_once(text: str, voice: str, out_path: Path) -> None:
-    communicate = edge_tts.Communicate(text, voice, rate="+10%")
-    await communicate.save(str(out_path))
-
-
-def _google_tts_fallback(text: str, out_path: Path) -> None:
-    q = urllib.parse.quote(text[:180])
-    url = f"https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=vi&q={q}"
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-    )
-    with urllib.request.urlopen(req, timeout=25) as resp:
-        data = resp.read()
-    if len(data) < 1000:
-        raise RuntimeError("Google TTS dự phòng không trả về âm thanh.")
-    out_path.write_bytes(data)
-
-
-def create_voiceover(text: str) -> None:
-    print("[3/5] Đang tạo giọng đọc mở đầu tiếng Việt...", flush=True)
-    if VOICE_FILE.exists():
-        VOICE_FILE.unlink()
-
-    clean_text = " ".join(text.strip().split())
-    for voice in (VOICE_NAME, "vi-VN-HoaiMyNeural"):
-        try:
-            asyncio.run(_edge_tts_once(clean_text, voice, VOICE_FILE))
-            if VOICE_FILE.exists() and VOICE_FILE.stat().st_size > 1000:
-                print(f"-> Đã tạo giọng đọc ({voice}): {VOICE_FILE}", flush=True)
-                return
-        except Exception as exc:
-            print(f"-> Edge-TTS {voice} lỗi ({exc}), thử dự phòng...", flush=True)
-            time.sleep(1.0)
-
-    _google_tts_fallback(clean_text, VOICE_FILE)
-    print(f"-> Đã tạo giọng đọc Google dự phòng: {VOICE_FILE}", flush=True)
-
-
-def get_media_duration(file_path: Path) -> float:
-    cmd = [
-        "ffprobe",
-        "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        str(file_path),
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
-    return float(res.stdout.strip())
-
-
-def has_audio_stream(file_path: Path) -> bool:
-    cmd = [
-        "ffprobe",
-        "-v", "error",
-        "-select_streams", "a",
-        "-show_entries", "stream=codec_type",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        str(file_path),
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    return "audio" in (res.stdout or "")
-
-
-def render_final_short(raw_video: Path) -> None:
-    """
-    Dựng video dọc 9:16 nền mờ đẹp mắt (tối đa 3 phút - 175 giây):
-    - 5-7 giây đầu: giọng đọc Việt nổi bật, tiếng gốc hạ xuống 15%.
-    - Phần còn lại: tiếng gốc bật lại 100% đến hết video.
-    """
-    print("[4/5] Đang dựng video 9:16 nền mờ + trộn âm thanh gốc...", flush=True)
-    if FINAL_VIDEO.exists():
-        FINAL_VIDEO.unlink()
-
-    voice_dur = get_media_duration(VOICE_FILE)
-    raw_dur = get_media_duration(raw_video)
-    target_dur = min(raw_dur, MAX_VIDEO_SECONDS)
-    video_has_audio = has_audio_stream(raw_video)
-
-    v_filter = (
-        "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
-        "crop=1080:1920,boxblur=20:5[bg];"
-        "[0:v]scale=1080:1920:force_original_aspect_ratio=decrease[fg];"
-        "[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1[v]"
-    )
-
-    if video_has_audio:
-        a_filter = (
-            f"[0:a]volume='if(lt(t,{voice_dur:.2f}),0.15,1.0)':eval=frame[orig_a];"
-            "[1:a]volume=1.35[hook_a];"
-            "[orig_a][hook_a]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]"
-        )
-    else:
-        a_filter = "[1:a]volume=1.35,apad[a]"
-
-    filter_complex = f"{v_filter};{a_filter}"
-
-    cmd = [
-        "ffmpeg", "-y",
-        "-i", str(raw_video),
-        "-i", str(VOICE_FILE),
-        "-filter_complex", filter_complex,
-        "-map", "[v]",
-        "-map", "[a]",
-        "-t", f"{target_dur:.2f}",
-        "-c:v", "libx264",
-        "-preset", "fast",
-        "-pix_fmt", "yuv420p",
-        "-c:a", "aac",
-        "-b:a", "192k",
-        str(FINAL_VIDEO),
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if res.returncode != 0 or not FINAL_VIDEO.exists():
-        raise RuntimeError(f"Lỗi dựng video FFmpeg:\n{res.stderr}")
-    print(f"-> Đã xuất video hoàn chỉnh ({target_dur:.1f}s): {FINAL_VIDEO}", flush=True)
+os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 
 def get_youtube_service():
-    """Hỗ trợ đầy đủ YT_CLIENT_ID / YOUTUBE_CLIENT_ID và YOUTUBE_TOKEN_JSON."""
-    token_json = os.getenv("YOUTUBE_TOKEN_JSON")
-    if token_json:
-        info = json.loads(token_json)
-        creds = Credentials.from_authorized_user_info(info)
+    """Khởi tạo YouTube API từ token.json hoặc biến môi trường YOUTUBE_TOKEN_JSON."""
+    token_data = None
+    if os.path.exists("token.json"):
+        with open("token.json", "r", encoding="utf-8") as f:
+            token_data = json.load(f)
+    elif os.environ.get("YOUTUBE_TOKEN_JSON"):
+        token_data = json.loads(os.environ["YOUTUBE_TOKEN_JSON"])
     else:
-        client_id = os.getenv("YT_CLIENT_ID") or os.getenv("YOUTUBE_CLIENT_ID")
-        client_secret = os.getenv("YT_CLIENT_SECRET") or os.getenv("YOUTUBE_CLIENT_SECRET")
-        refresh_token = os.getenv("YT_REFRESH_TOKEN") or os.getenv("YOUTUBE_REFRESH_TOKEN")
-        if not all([client_id, client_secret, refresh_token]):
-            raise RuntimeError(
-                "Thiếu Secret YouTube (YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN)."
-            )
-        creds = Credentials(
-            token=None,
-            refresh_token=refresh_token,
-            token_uri="https://oauth2.googleapis.com/token",
-            client_id=client_id,
-            client_secret=client_secret,
-            scopes=["https://www.googleapis.com/auth/youtube.upload"],
-        )
+        raise RuntimeError("Không tìm thấy token.json hoặc secret YOUTUBE_TOKEN_JSON.")
 
-    if not creds.valid:
+    creds = Credentials.from_authorized_user_info(
+        token_data,
+        scopes=[
+            "https://www.googleapis.com/auth/youtube.upload",
+            "https://www.googleapis.com/auth/youtube.readonly",
+        ],
+    )
+    if creds.expired and creds.refresh_token:
         creds.refresh(Request())
+        if os.path.exists("token.json"):
+            with open("token.json", "w", encoding="utf-8") as f:
+                f.write(creds.to_json())
 
     return build("youtube", "v3", credentials=creds)
 
 
-def upload_to_youtube(meta: dict) -> str:
-    print("[5/5] Đang đăng video Stickman lên YouTube Shorts...", flush=True)
-    youtube = get_youtube_service()
+def load_uploaded_ids():
+    if not os.path.exists(HISTORY_FILE):
+        return set()
+    with open(HISTORY_FILE, "r", encoding="utf-8") as f:
+        return {line.strip() for line in f if line.strip()}
 
+
+def save_uploaded_id(video_id):
+    with open(HISTORY_FILE, "a", encoding="utf-8") as f:
+        f.write(f"{video_id}\n")
+
+
+def find_trending_video(youtube):
+    """Tự động tìm video mới nhất / xu hướng nhất trên YouTube chưa từng đăng."""
+    uploaded = load_uploaded_ids()
+
+    if SEARCH_QUERY.strip():
+        published_after = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        req = youtube.search().list(
+            part="snippet",
+            q=SEARCH_QUERY,
+            type="video",
+            order="viewCount",
+            publishedAfter=published_after,
+            videoDuration="medium",  # Từ 4 đến 20 phút
+            maxResults=20,
+        )
+        res = req.execute()
+        for item in res.get("items", []):
+            vid = item["id"]["videoId"]
+            if vid not in uploaded:
+                return {
+                    "id": vid,
+                    "title": item["snippet"]["title"],
+                    "url": f"https://www.youtube.com/watch?v={vid}",
+                }
+    else:
+        req = youtube.videos().list(
+            part="snippet,contentDetails",
+            chart="mostPopular",
+            regionCode=REGION_CODE,
+            maxResults=25,
+        )
+        res = req.execute()
+        for item in res.get("items", []):
+            vid = item["id"]
+            if vid not in uploaded:
+                return {
+                    "id": vid,
+                    "title": item["snippet"]["title"],
+                    "url": f"https://www.youtube.com/watch?v={vid}",
+                }
+
+    raise RuntimeError("Không tìm thấy video xu hướng mới nào chưa đăng.")
+
+
+def download_video_5min(url, raw_path):
+    """Tải video có 3 lớp dự phòng chống chặn bot và tự giới hạn 5 phút."""
+    cookie_args = ["--cookies", "cookies.txt"] if os.path.exists("cookies.txt") else []
+
+    # Lớp 1: yt-dlp tải thẳng đoạn 0-300s bằng client android_vr / ios (né bot check)
+    cmd1 = [
+        "yt-dlp",
+        "--extractor-args", "youtube:player_client=android_vr,ios,tv_embedded",
+        "--download-sections", f"*0-{DURATION_SECONDS}",
+        "-f", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/18",
+        "--merge-output-format", "mp4",
+        "-o", raw_path,
+        *cookie_args,
+        url,
+    ]
+    print(">> [1/3] Đang tải bằng yt-dlp (android_vr/ios)...")
+    if subprocess.run(cmd1).returncode == 0 and os.path.exists(raw_path):
+        return raw_path
+
+    # Lớp 2: yt-dlp tải định dạng mp4 gốc đơn giản (format 18) rồi cắt sau
+    cmd2 = [
+        "yt-dlp",
+        "--extractor-args", "youtube:player_client=mweb,web_safari",
+        "-f", "18/best[ext=mp4]",
+        "-o", raw_path,
+        *cookie_args,
+        url,
+    ]
+    print(">> [2/3] Thử dự phòng yt-dlp (mweb)...")
+    if subprocess.run(cmd2).returncode == 0 and os.path.exists(raw_path):
+        return raw_path
+
+    # Lớp 3: Tải qua Cobalt API (không dùng IP YouTube trực tiếp)
+    print(">> [3/3] Thử dự phòng qua Cobalt API...")
+    resp = requests.post(
+        "https://api.cobalt.tools/",
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0",
+        },
+        json={"url": url, "videoQuality": "720"},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    dl_url = resp.json().get("url")
+    if not dl_url:
+        raise RuntimeError(f"Cobalt không trả về link tải: {resp.text}")
+
+    with requests.get(dl_url, stream=True, timeout=120) as r:
+        r.raise_for_status()
+        with open(raw_path, "wb") as f:
+            for chunk in r.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    f.write(chunk)
+
+    return raw_path
+
+
+def generate_metadata_with_gemini(original_title):
+    """Dùng Gemini 2.5 Flash viết tiêu đề, mô tả, tags và lời dẫn mở đầu tiếng Việt."""
+    api_key = os.environ.get("GEMINI_API_KEY")
+    fallback = {
+        "title": f"{original_title[:80]} | Bản Cắt 5 Phút Cực Cuốn",
+        "description": f"Tổng hợp diễn biến hấp dẫn nhất trong 5 phút từ video đang gây bão: {original_title}\n\n#trending #xuhuong #videohay",
+        "tags": ["trending", "xu hướng", "video hot", "giải trí"],
+        "intro_hook": "Chào mừng các bạn quay trở lại! Đây là những diễn biến hấp dẫn và kịch tính nhất trong 5 phút của video đang gây bão hôm nay. Cùng xem ngay nhé!",
+    }
+    if not api_key:
+        return fallback
+
+    prompt = (
+        f'Dựa trên tiêu đề video YouTube đang xu hướng: "{original_title}". '
+        "Hãy trả về đúng 1 JSON hợp lệ (không thêm markdown) gồm 4 trường:\n"
+        '{"title": "Tiêu đề tiếng Việt giật gân, dưới 90 ký tự", '
+        '"description": "Mô tả tiếng Việt ngắn gọn 3 dòng kèm hashtag", '
+        '"tags": ["tag1", "tag2", "tag3", "tag4", "tag5"], '
+        '"intro_hook": "Lời dẫn mở đầu tiếng Việt tự nhiên khoảng 25-35 từ để đọc bằng AI ở đầu video"}'
+    )
+    try:
+        r = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}",
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+            timeout=30,
+        )
+        r.raise_for_status()
+        text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+        text = text.replace("```json", "").replace("```", "").strip()
+        data = json.loads(text)
+        return {
+            "title": str(data.get("title", fallback["title"]))[:95],
+            "description": str(data.get("description", fallback["description"])),
+            "tags": data.get("tags", fallback["tags"]),
+            "intro_hook": str(data.get("intro_hook", fallback["intro_hook"])),
+        }
+    except Exception as e:
+        print(f"Cảnh báo Gemini lỗi, dùng metadata mặc định: {e}")
+        return fallback
+
+
+async def create_voiceover(text, audio_path):
+    import edge_tts
+    communicate = edge_tts.Communicate(text, TTS_VOICE)
+    await communicate.save(audio_path)
+
+
+def edit_video_5min(raw_path, voice_path, final_path):
+    """Cắt chuẩn tối đa 5 phút (300s), chuẩn hóa 16:9 720p, trộn giọng AI mở đầu."""
+    cmd = [
+        "ffmpeg", "-y",
+        "-i", raw_path,
+        "-i", voice_path,
+        "-t", str(DURATION_SECONDS),
+        "-filter_complex",
+        "[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,eq=contrast=1.03:saturation=1.05[v];"
+        "[0:a]volume=0.85[a0];"
+        "[1:a]volume=1.6[a1];"
+        "[a0][a1]amix=inputs=2:duration=first:dropout_transition=2[a]",
+        "-map", "[v]",
+        "-map", "[a]",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:a", "aac", "-b:a", "128k",
+        "-movflags", "+faststart",
+        final_path,
+    ]
+    subprocess.run(cmd, check=True)
+
+
+def upload_to_youtube(youtube, video_path, meta):
     body = {
         "snippet": {
-            "title": meta["title"][:100],
+            "title": meta["title"],
             "description": meta["description"],
-            "tags": meta.get("tags", ["shorts", "stickman", "hoathinh"]),
-            "categoryId": "24",
+            "tags": meta["tags"],
+            "categoryId": "24",  # Giải trí
         },
         "status": {
-            "privacyStatus": os.getenv("YOUTUBE_PRIVACY", "public"),
+            "privacyStatus": PRIVACY_STATUS,
             "selfDeclaredMadeForKids": False,
         },
     }
-
-    media = MediaFileUpload(
-        str(FINAL_VIDEO),
-        mimetype="video/mp4",
-        resumable=True,
-    )
-    request = youtube.videos().insert(
-        part="snippet,status",
-        body=body,
-        media_body=media,
-    )
-    response = request.execute()
-    video_id = response["id"]
-    print(f"-> ĐĂNG THÀNH CÔNG! Link: https://youtube.com/shorts/{video_id}", flush=True)
-    return video_id
+    media = MediaFileUpload(video_path, chunksize=5 * 1024 * 1024, resumable=True)
+    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    response = None
+    while response is None:
+        status, response = req.next_chunk()
+        if status:
+            print(f"Đang đăng YouTube: {int(status.progress() * 100)}%")
+    print(f"ĐĂNG THÀNH CÔNG! Link: https://youtu.be/{response['id']}")
+    return response["id"]
 
 
-def main() -> None:
-    video = pick_video_from_input()
-    meta = generate_hook_and_metadata(video["title"])
-    create_voiceover(meta["narration"])
-    render_final_short(video["path"])
-    upload_to_youtube(meta)
-    save_posted_id(video["id"])
-    print("HOÀN TẤT TOÀN BỘ QUY TRÌNH!", flush=True)
+def main():
+    youtube = get_youtube_service()
+
+    print("1. Đang tìm video mới nhất / xu hướng nhất trên YouTube...")
+    video = find_trending_video(youtube)
+    print(f"-> Chọn video: {video['title']} ({video['url']})")
+
+    raw_path = os.path.join(OUTPUT_DIR, "raw_input.mp4")
+    voice_path = os.path.join(OUTPUT_DIR, "intro_voice.mp3")
+    final_path = os.path.join(OUTPUT_DIR, "final_5min.mp4")
+
+    print("2. Đang tải video (tối đa 5 phút)...")
+    download_video_5min(video["url"], raw_path)
+
+    print("3. Đang tạo tiêu đề & lời dẫn AI...")
+    meta = generate_metadata_with_gemini(video["title"])
+    asyncio.run(create_voiceover(meta["intro_hook"], voice_path))
+
+    print("4. Đang dựng & cắt đúng 5 phút bằng FFmpeg...")
+    edit_video_5min(raw_path, voice_path, final_path)
+
+    print("5. Đang đăng lên kênh YouTube...")
+    upload_to_youtube(youtube, final_path, meta)
+    save_uploaded_id(video["id"])
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as exc:
-        print(f"[LỖI] {exc}", file=sys.stderr, flush=True)
-        sys.exit(1)
+    main()
