@@ -17,6 +17,7 @@ PRIVACY_STATUS = "public"       # "public" (công khai) hoặc "unlisted" (khôn
 TTS_VOICE = "vi-VN-NamMinhNeural"
 OUTPUT_DIR = "output"
 HISTORY_FILE = "uploaded_ids.txt"
+TOPICS_HISTORY_FILE = "posted_topics.json"
 
 FALLBACK_CHANNELS = [
     "UCbKWv2x9t6u8yZoB3KcPtnw",  # Alan Becker
@@ -83,9 +84,23 @@ def load_uploaded_ids():
         return {line.strip() for line in f if line.strip()}
 
 
-def save_uploaded_id(video_id):
+def save_uploaded_id(video_id, title=""):
     with open(HISTORY_FILE, "a", encoding="utf-8") as f:
         f.write(f"{video_id}\n")
+
+    topics = []
+    if os.path.exists(TOPICS_HISTORY_FILE):
+        try:
+            with open(TOPICS_HISTORY_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, list):
+                    topics = loaded
+        except Exception:
+            topics = []
+
+    topics.append({"id": video_id, "title": title})
+    with open(TOPICS_HISTORY_FILE, "w", encoding="utf-8") as f:
+        json.dump(topics, f, ensure_ascii=False, indent=2)
 
 
 def get_candidate_videos():
@@ -94,7 +109,13 @@ def get_candidate_videos():
     seen = set()
 
     query = SEARCH_QUERY.strip() or "trending vietnam"
-    cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", f"ytsearch15:{query}"]
+    cmd = [
+        "yt-dlp",
+        "--js-runtimes", "node",
+        "--flat-playlist",
+        "--dump-single-json",
+        f"ytsearch15:{query}",
+    ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode == 0 and res.stdout.strip():
         try:
@@ -141,15 +162,15 @@ def download_video_5min(video, raw_path, proxy):
     cookie_args = ["--cookies", "cookies.txt"] if has_cookies else []
     proxy_args = ["--proxy", proxy] if proxy else []
 
-    # 1. Ưu tiên dùng cookies.txt + client web
+    # 1. Ưu tiên dùng cookies.txt + Node JS runtime
     if has_cookies:
-        print(">> [1/3] Đang tải bằng yt-dlp + cookies.txt (client=web)...")
+        print(">> [1/3] Đang tải bằng yt-dlp + cookies.txt + node...")
         cmd_cookies = [
             "yt-dlp",
+            "--js-runtimes", "node",
             *cookie_args,
-            "--extractor-args", "youtube:player_client=web",
             "--download-sections", f"*0-{DURATION_SECONDS}",
-            "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
+            "-f", "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
             "--merge-output-format", "mp4",
             "-o", raw_path,
             url,
@@ -157,16 +178,16 @@ def download_video_5min(video, raw_path, proxy):
         if subprocess.run(cmd_cookies).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
             return True
 
-    # 2. Thử dùng cookies.txt + proxy
+    # 2. Thử dùng cookies.txt + proxy + Node JS runtime
     if has_cookies and proxy:
         print(f">> [2/3] Đang tải bằng yt-dlp + cookies.txt + proxy ({proxy.split('@')[-1]})...")
         cmd_both = [
             "yt-dlp",
+            "--js-runtimes", "node",
             *cookie_args,
             *proxy_args,
-            "--extractor-args", "youtube:player_client=web,mweb",
             "--download-sections", f"*0-{DURATION_SECONDS}",
-            "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
+            "-f", "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
             "--merge-output-format", "mp4",
             "-o", raw_path,
             url,
@@ -174,15 +195,16 @@ def download_video_5min(video, raw_path, proxy):
         if subprocess.run(cmd_both).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
             return True
 
-    # 3. Dự phòng proxy không cookies
+    # 3. Dự phòng proxy không cookies + Node JS runtime
     if proxy:
         print(f">> [3/3] Đang tải qua proxy ({proxy.split('@')[-1]})...")
         cmd_proxy = [
             "yt-dlp",
+            "--js-runtimes", "node",
             *proxy_args,
             "--extractor-args", "youtube:player_client=android_vr,ios,web",
             "--download-sections", f"*0-{DURATION_SECONDS}",
-            "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
+            "-f", "bv*[height<=720]+ba/b[height<=720]/bv*+ba/b",
             "--merge-output-format", "mp4",
             "-o", raw_path,
             url,
@@ -316,7 +338,7 @@ def main():
 
     print("5. Đang đăng lên kênh YouTube...")
     upload_to_youtube(youtube, final_path, meta)
-    save_uploaded_id(selected_video["id"])
+    save_uploaded_id(selected_video["id"], selected_video["title"])
 
 
 if __name__ == "__main__":
