@@ -13,20 +13,12 @@ from googleapiclient.http import MediaFileUpload
 
 # ================== CẤU HÌNH NHANH ==================
 DURATION_SECONDS = 300          # Cắt đúng 5 phút (300 giây)
+SEARCH_QUERY = "xu hướng việt nam mới nhất 2026"
 PRIVACY_STATUS = "public"       # "public" (công khai) hoặc "unlisted" (không công khai)
 TTS_VOICE = "vi-VN-NamMinhNeural"
 OUTPUT_DIR = "output"
 HISTORY_FILE = "uploaded_ids.txt"
 TOPICS_HISTORY_FILE = "posted_topics.json"
-
-SEARCH_QUERIES = [
-    "xu hướng việt nam mới nhất 2026",
-    "tin tức nóng việt nam hôm nay",
-    "review công nghệ ai mới nhất",
-    "kênh giải trí hot việt nam",
-    "podcast kinh tế nhân sự 2026",
-    "video triệu view việt nam gần đây",
-]
 
 FALLBACK_CHANNELS = [
     "UCbKWv2x9t6u8yZoB3KcPtnw",  # Alan Becker
@@ -117,17 +109,13 @@ def get_candidate_videos():
     candidates = []
     seen = set()
 
-    queries = SEARCH_QUERIES.copy()
-    random.shuffle(queries)
-    selected_query = queries[0]
-    print(f">> Từ khóa tìm kiếm lần này: {selected_query}")
-
+    query = SEARCH_QUERY.strip() or "trending vietnam"
     cmd = [
         "yt-dlp",
         "--js-runtimes", "node",
         "--flat-playlist",
         "--dump-single-json",
-        f"ytsearch20:{selected_query}",
+        f"ytsearch15:{query}",
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode == 0 and res.stdout.strip():
@@ -143,10 +131,8 @@ def get_candidate_videos():
         except Exception:
             pass
 
-    channels = FALLBACK_CHANNELS.copy()
-    random.shuffle(channels)
     ns = {"atom": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
-    for channel_id in channels:
+    for channel_id in FALLBACK_CHANNELS:
         try:
             r = requests.get(f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}", timeout=15)
             if r.status_code == 200:
@@ -179,13 +165,14 @@ def download_video_5min(video, raw_path, proxy):
     proxy_args = ["--proxy", proxy] if proxy else []
 
     if has_cookies:
-        print(">> [1/3] Đang tải bằng yt-dlp + cookies.txt + node...")
+        print(">> [1/3] Đang tải bằng yt-dlp + cookies.txt (client=web)...")
         cmd_cookies = [
             "yt-dlp",
             "--js-runtimes", "node",
             *cookie_args,
+            "--extractor-args", "youtube:player_client=web",
             "--download-sections", f"*0-{DURATION_SECONDS}",
-            "-f", "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
+            "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
             "--merge-output-format", "mp4",
             "-o", raw_path,
             url,
@@ -200,8 +187,9 @@ def download_video_5min(video, raw_path, proxy):
             "--js-runtimes", "node",
             *cookie_args,
             *proxy_args,
+            "--extractor-args", "youtube:player_client=web,mweb",
             "--download-sections", f"*0-{DURATION_SECONDS}",
-            "-f", "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
+            "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
             "--merge-output-format", "mp4",
             "-o", raw_path,
             url,
@@ -217,7 +205,7 @@ def download_video_5min(video, raw_path, proxy):
             *proxy_args,
             "--extractor-args", "youtube:player_client=android_vr,ios,web",
             "--download-sections", f"*0-{DURATION_SECONDS}",
-            "-f", "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
+            "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
             "--merge-output-format", "mp4",
             "-o", raw_path,
             url,
@@ -241,10 +229,10 @@ def generate_metadata_with_gemini(original_title):
     api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     safe_orig = sanitize_title(original_title, "Video Xu Huong")
     fallback = {
-        "title": sanitize_title(f"{safe_orig[:75]} | Ban Cat 5 Phut"),
-        "description": f"Tong hop dien bien hap dan nhat trong 5 phut tu video: {safe_orig}\n\n#trending #xuhuong #videohay",
-        "tags": ["trending", "xu huong", "video hot", "giai tri"],
-        "intro_hook": "Chao mung cac ban quay tro lai! Day la nhung dien bien hap dan va kich tinh nhat trong 5 phut cua video dang gay bao hom nay. Cung xem ngay nhe!",
+        "title": sanitize_title(f"{safe_orig[:75]} | Bản Cắt 5 Phút Cực Cuốn"),
+        "description": f"Tổng hợp diễn biến hấp dẫn nhất trong 5 phút từ video đang gây bão: {safe_orig}\n\n#trending #xuhuong #videohay",
+        "tags": ["trending", "xu hướng", "video hot", "giải trí"],
+        "intro_hook": "Chào mừng các bạn quay trở lại! Đây là những diễn biến hấp dẫn và kịch tính nhất trong 5 phút của video đang gây bão hôm nay. Cùng xem ngay nhé!",
     }
     if not api_key:
         return fallback
@@ -252,39 +240,35 @@ def generate_metadata_with_gemini(original_title):
     prompt = (
         f'Dựa trên tiêu đề video YouTube đang xu hướng: "{safe_orig}". '
         "Hãy trả về đúng 1 JSON hợp lệ (không thêm markdown) gồm 4 trường:\n"
-        '{"title": "Tiêu đề tiếng Việt hấp dẫn, dưới 90 ký tự, không dùng ký tự < >", '
+        '{"title": "Tiêu đề tiếng Việt giật gân, dưới 90 ký tự, không dùng ký tự < >", '
         '"description": "Mô tả tiếng Việt ngắn gọn 3 dòng kèm hashtag", '
         '"tags": ["tag1", "tag2", "tag3", "tag4", "tag5"], '
         '"intro_hook": "Lời dẫn mở đầu tiếng Việt tự nhiên khoảng 25-35 từ để đọc bằng AI ở đầu video"}'
     )
-
-    for model_name in ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]:
-        try:
-            r = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}",
-                json={"contents": [{"parts": [{"text": prompt}]}]},
-                timeout=30,
-            )
-            r.raise_for_status()
-            text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-            text = text.replace("```json", "").replace("```", "").strip()
-            data = json.loads(text)
-            raw_t = data.get("title") or fallback["title"]
-            raw_d = str(data.get("description") or fallback["description"]).strip() or fallback["description"]
-            raw_tags = data.get("tags") if isinstance(data.get("tags"), list) else fallback["tags"]
-            clean_tags = [str(t).strip()[:30] for t in raw_tags if str(t).strip()][:15]
-            hook = str(data.get("intro_hook") or fallback["intro_hook"]).strip() or fallback["intro_hook"]
-            return {
-                "title": sanitize_title(raw_t, fallback["title"]),
-                "description": raw_d[:4900],
-                "tags": clean_tags or fallback["tags"],
-                "intro_hook": hook,
-            }
-        except Exception as e:
-            print(f"Cảnh báo model {model_name} lỗi: {e}")
-
-    print("Dùng metadata mặc định an toàn.")
-    return fallback
+    try:
+        r = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}",
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+            timeout=30,
+        )
+        r.raise_for_status()
+        text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+        text = text.replace("```json", "").replace("```", "").strip()
+        data = json.loads(text)
+        raw_t = data.get("title") or fallback["title"]
+        raw_d = str(data.get("description") or fallback["description"]).strip() or fallback["description"]
+        raw_tags = data.get("tags") if isinstance(data.get("tags"), list) else fallback["tags"]
+        clean_tags = [str(t).strip()[:30] for t in raw_tags if str(t).strip()][:15]
+        hook = str(data.get("intro_hook") or fallback["intro_hook"]).strip() or fallback["intro_hook"]
+        return {
+            "title": sanitize_title(raw_t, fallback["title"]),
+            "description": raw_d[:4900],
+            "tags": clean_tags or fallback["tags"],
+            "intro_hook": hook,
+        }
+    except Exception as e:
+        print(f"Cảnh báo Gemini lỗi, dùng metadata mặc định: {e}")
+        return fallback
 
 
 async def create_voiceover(text, audio_path):
@@ -300,14 +284,14 @@ def edit_video_5min(raw_path, voice_path, final_path):
         "-i", voice_path,
         "-t", str(DURATION_SECONDS),
         "-filter_complex",
-        "[0:v]scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,unsharp=5:5:0.5:5:5:0.0,eq=contrast=1.04:saturation=1.06[v];"
+        "[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,eq=contrast=1.03:saturation=1.05[v];"
         "[0:a]volume=0.85[a0];"
         "[1:a]volume=1.6[a1];"
         "[a0][a1]amix=inputs=2:duration=first:dropout_transition=2[a]",
         "-map", "[v]",
         "-map", "[a]",
-        "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:a", "aac", "-b:a", "128k",
         "-movflags", "+faststart",
         final_path,
     ]
