@@ -20,11 +20,13 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Cai dat FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - name: Cai dat FFmpeg & Font
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
 
       - name: Cai dat thu vien Python
-        run: pip install -r van-phong-ai-youtube-auto/requirements.txt
+        run: |
+          pip install -r van-phong-ai-youtube-auto/requirements.txt
+          pip install -U yt-dlp
 
       - name: Chay 5 nhan vien AI
         working-directory: van-phong-ai-youtube-auto
@@ -34,6 +36,7 @@ jobs:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
         run: python ai_office_auto.py
 
       - name: Luu lich su chu de da dang
@@ -50,3 +53,4 @@ jobs:
           name: generated-short-${{ github.run_number }}
           path: van-phong-ai-youtube-auto/output/final_short.mp4
           retention-days: 7
+    
