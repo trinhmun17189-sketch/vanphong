@@ -243,3 +243,719 @@ def parse_json(raw):
     data.setdefault("tags", [])
 
     return data
+    # ================= EMPLOYEE 1: HUNTER =================
+
+def search_videos(expression, source, history, extra_args):
+    found = []
+
+    cmd = [
+        "yt-dlp",
+        "--flat-playlist",
+        "--dump-json",
+        "--no-warnings",
+        "--ignore-errors",
+        *extra_args,
+        expression
+    ]
+
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=90
+        )
+
+        for line in result.stdout.splitlines():
+            try:
+                info = json.loads(line)
+            except Exception:
+                continue
+
+            vid = str(info.get("id") or "").strip()
+            title = str(info.get("title") or "").strip()
+            duration = info.get("duration") or 0
+
+            url = info.get("webpage_url") or ""
+
+            if not url and vid:
+                if source == "youtube":
+                    url = f"https://www.youtube.com/watch?v={vid}"
+                elif source == "bilibili":
+                    url = f"https://www.bilibili.com/video/{vid}"
+
+            if (
+                vid and url
+                and 60 <= duration <= 360
+                and vid not in history
+            ):
+                found.append({
+                    "id": vid,
+                    "title": title,
+                    "duration": int(duration),
+                    "url": url,
+                    "source": source
+                })
+
+    except Exception as e:
+        print(" -> Bỏ qua truy vấn:", e)
+
+    return found
+
+
+def agent_hunter(history):
+    print("[1/5] Nhân viên Săn nguồn...")
+
+    cookies = setup_cookies()
+    queries = SEARCH_QUERIES[:]
+    random.shuffle(queries)
+
+    candidates = []
+
+    for query in queries[:3]:
+        candidates.extend(
+            search_videos(
+                f"ytsearch8:{query}",
+                "youtube",
+                history,
+                cookies
+            )
+        )
+
+        if len(candidates) >= 8:
+            break
+
+    for query in ["火柴人 打斗 动画", "火柴人 武侠"]:
+        candidates.extend(
+            search_videos(
+                f"bilisearch6:{query}",
+                "bilibili",
+                history,
+                []
+            )
+        )
+
+        if len(candidates) >= 12:
+            break
+
+    if not candidates:
+        raise RuntimeError("Không tìm được video nguồn.")
+
+    print(f" -> Tìm được {len(candidates)} video.")
+
+    return candidates
+
+
+# ================= EMPLOYEE 2: DIRECTOR =================
+
+def download_video(candidate):
+    output = os.path.join(
+        OUT_DIR,
+        "source_stickman.%(ext)s"
+    )
+
+    for old in glob.glob(
+        os.path.join(OUT_DIR, "source_stickman.*")
+    ):
+        try:
+            os.remove(old)
+        except OSError:
+            pass
+
+    cmd = [
+        "yt-dlp",
+        "--no-warnings",
+        "--no-playlist",
+        "--retries", "3",
+        "--fragment-retries", "3",
+        "-S", "res:720",
+        "-f", "bv*[height<=720]+ba/b[height<=720]/b",
+        *setup_cookies(),
+        "-o", output,
+        candidate["url"]
+    ]
+
+    try:
+        subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=240
+        )
+
+        files = [
+            x for x in glob.glob(
+                os.path.join(OUT_DIR, "source_stickman.*")
+            )
+            if not x.endswith((".part", ".ytdl"))
+            and os.path.getsize(x) > 300_000
+        ]
+
+        for path in files:
+            try:
+                get_duration(path)
+                print(" -> Tải thành công:", path)
+                return path
+            except Exception:
+                pass
+
+    except Exception as e:
+        print(" -> Tải thất bại:", str(e)[:300])
+
+    return None
+
+
+def agent_director(candidates):
+    print("[2/5] Nhân viên Đạo diễn...")
+
+    youtube = [
+        x for x in candidates
+        if x["source"] == "youtube"
+    ]
+
+    bili = [
+        x for x in candidates
+        if x["source"] == "bilibili"
+    ]
+
+    random.shuffle(youtube)
+    random.shuffle(bili)
+
+    chosen = None
+    raw_video = None
+
+    for candidate in youtube + bili:
+        print(
+            f" -> Đang tải: {candidate['title']} "
+            f"({candidate['duration']}s)"
+        )
+
+        raw_video = download_video(candidate)
+
+        if raw_video:
+            chosen = candidate
+            break
+
+    if not chosen:
+        raise RuntimeError("Không tải được video nguồn.")
+
+    duration = get_duration(raw_video)
+    chosen["duration"] = int(duration)
+
+    frames = []
+
+    for i in range(10):
+        timestamp = max(
+            0.5,
+            duration * (i + 0.5) / 10
+        )
+
+        frame = os.path.join(
+            OUT_DIR,
+            f"frame_{i:02d}.jpg"
+        )
+
+        try:
+            run_command([
+                "ffmpeg", "-y",
+                "-ss", str(timestamp),
+                "-i", raw_video,
+                "-frames:v", "1",
+                "-vf", "scale=640:-1",
+                "-q:v", "4",
+                frame
+            ], 30)
+
+            if os.path.exists(frame):
+                frames.append(frame)
+
+        except Exception:
+            pass
+
+    if not frames:
+        raise RuntimeError(
+            "Không trích xuất được khung hình."
+        )
+
+    print(
+        f" -> Video {duration:.1f}s, "
+        f"có {len(frames)} khung hình."
+    )
+
+    return chosen, raw_video, frames
+    # ================= EMPLOYEE 3: SCRIPTWRITER =================
+
+def agent_scriptwriter(client, video_info, frames):
+    print("[3/5] Nhân viên Biên kịch...")
+
+    duration = video_info["duration"]
+    count = max(10, min(28, int(duration / 8)))
+
+    prompt = f"""
+Bạn là biên kịch review hoạt hình người que võ hiệp.
+
+Tiêu đề nguồn: {video_info['title']}
+Thời lượng: {duration} giây.
+
+Quan sát các khung hình theo thứ tự thời gian.
+Viết lời thuyết minh tiếng Việt sáng tạo,
+hài hước, kịch tính và bám sát diễn biến thực tế.
+
+Yêu cầu:
+- Mở đầu hấp dẫn.
+- Diễn biến mạch lạc.
+- Có cao trào.
+- Không bịa tình tiết không nhìn thấy.
+- Chia đúng {count} đoạn ngắn.
+- Dễ đọc bằng giọng AI.
+
+Trả về JSON:
+
+{{
+ "youtube_title": "Tiêu đề hấp dẫn dưới 95 ký tự",
+ "youtube_description": "Mô tả video và hashtag",
+ "tags": ["hoat hinh nguoi que", "stickman", "vo hiep"],
+ "segments": [
+   "Lời bình luận đoạn 1",
+   "Lời bình luận đoạn 2"
+ ]
+}}
+"""
+
+    parts = [prompt]
+
+    for frame in frames:
+        with open(frame, "rb") as f:
+            parts.append(
+                types.Part.from_bytes(
+                    data=f.read(),
+                    mime_type="image/jpeg"
+                )
+            )
+
+    result, model = generate_with_fallback(
+        client,
+        parts,
+        types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.75
+        )
+    )
+
+    script = parse_json(result.text)
+
+    print(
+        f" -> Viết xong {len(script['segments'])} đoạn "
+        f"bằng {model}."
+    )
+
+    return script
+
+
+# ================= EMPLOYEE 4: TTS =================
+
+async def generate_tts(text, output):
+    text = re.sub(r"\s+", " ", str(text)).strip()
+
+    if not text:
+        raise ValueError("Đoạn thoại rỗng.")
+
+    last_error = None
+
+    for voice in TTS_VOICES:
+        for attempt in range(3):
+            try:
+                if os.path.exists(output):
+                    os.remove(output)
+
+                print(
+                    f" -> Edge TTS: {voice}, "
+                    f"lần {attempt + 1}"
+                )
+
+                communicate = edge_tts.Communicate(
+                    text=text,
+                    voice=voice,
+                    rate="+8%",
+                    pitch="+0Hz"
+                )
+
+                await asyncio.wait_for(
+                    communicate.save(output),
+                    timeout=90
+                )
+
+                if (
+                    os.path.exists(output)
+                    and os.path.getsize(output) > 1024
+                ):
+                    get_duration(output)
+                    return output
+
+                raise RuntimeError(
+                    "File âm thanh không hợp lệ."
+                )
+
+            except Exception as e:
+                last_error = e
+                print(" -> Edge TTS lỗi:", str(e)[:200])
+
+                if os.path.exists(output):
+                    os.remove(output)
+
+                await asyncio.sleep(2 ** attempt)
+
+    # Google TTS dự phòng
+    print(" -> Chuyển sang Google TTS...")
+
+    try:
+        def google_tts():
+            tts = gTTS(
+                text=text,
+                lang="vi",
+                slow=False
+            )
+            tts.save(output)
+
+        await asyncio.wait_for(
+            asyncio.to_thread(google_tts),
+            timeout=120
+        )
+
+        if (
+            os.path.exists(output)
+            and os.path.getsize(output) > 1024
+        ):
+            get_duration(output)
+            return output
+
+    except Exception as e:
+        last_error = e
+        print(" -> Google TTS lỗi:", e)
+
+    if os.path.exists(output):
+        os.remove(output)
+
+    raise RuntimeError(
+        f"Tất cả TTS thất bại: {last_error}"
+    )
+
+
+async def generate_all_audio(segments):
+    results = []
+
+    for i, text in enumerate(segments):
+        output = os.path.join(
+            OUT_DIR,
+            f"seg_{i:03d}.mp3"
+        )
+
+        await generate_tts(text, output)
+
+        results.append({
+            "path": output,
+            "text": text,
+            "duration": get_duration(output)
+        })
+
+    return results
+
+
+# ================= SUBTITLES =================
+
+def ass_time(seconds):
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = seconds % 60
+
+    return f"{h}:{m:02d}:{s:05.2f}"
+
+
+def build_subtitles(entries, output):
+    header = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,DejaVu Sans,34,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,2,40,40,36,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+
+    lines = [header]
+
+    for start, end, text in entries:
+        clean = (
+            str(text)
+            .replace("{", "")
+            .replace("}", "")
+            .replace("\n", " ")
+            .strip()
+        )
+
+        lines.append(
+            f"Dialogue: 0,{ass_time(start)},"
+            f"{ass_time(end)},Default,,0,0,0,,{clean}\n"
+        )
+
+    with open(output, "w", encoding="utf-8-sig") as f:
+        f.writelines(lines)
+
+
+# ================= VIDEO EDITOR =================
+
+def agent_editor(raw_video, script):
+    print("[4/5] Nhân viên Biên tập...")
+
+    audio_data = asyncio.run(
+        generate_all_audio(script["segments"])
+    )
+
+    if not audio_data:
+        raise RuntimeError("Không tạo được âm thanh.")
+
+    audio_list = []
+    subtitles = []
+    cursor = 0.0
+
+    for item in audio_data:
+        audio_list.append(item["path"])
+
+        subtitles.append((
+            cursor,
+            cursor + item["duration"],
+            item["text"]
+        ))
+
+        cursor += item["duration"]
+
+    concat_file = os.path.join(
+        OUT_DIR,
+        "concat_audio.txt"
+    )
+
+    with open(concat_file, "w", encoding="utf-8") as f:
+        for path in audio_list:
+            absolute = os.path.abspath(path)
+            f.write(f"file '{absolute}'\n")
+
+    full_audio = os.path.join(
+        OUT_DIR,
+        "full_voice.mp3"
+    )
+
+    run_command([
+        "ffmpeg", "-y",
+        "-f", "concat",
+        "-safe", "0",
+        "-i", concat_file,
+        "-c:a", "libmp3lame",
+        "-q:a", "2",
+        full_audio
+    ], 300)
+
+    audio_duration = get_duration(full_audio)
+
+    ass_path = os.path.abspath(
+        os.path.join(OUT_DIR, "subs.ass")
+    )
+
+    build_subtitles(subtitles, ass_path)
+
+    ass_filter = (
+        ass_path.replace("\\", "/")
+        .replace(":", "\\:")
+        .replace("'", r"\'")
+    )
+
+    final_video = os.path.join(
+        OUT_DIR,
+        "final_short.mp4"
+    )
+
+    vf = (
+        "scale=1280:720:force_original_aspect_ratio=decrease,"
+        "pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
+        "setsar=1,fps=30,"
+        f"ass='{ass_filter}'"
+    )
+
+    cmd = [
+        "ffmpeg", "-y",
+        "-stream_loop", "-1",
+        "-i", raw_video,
+        "-i", full_audio,
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-vf", vf,
+        "-af", "loudnorm=I=-16:TP=-1.5:LRA=7",
+        "-t", f"{audio_duration + 0.3:.2f}",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "22",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        "-ar", "44100",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        final_video
+    ]
+
+    run_command(cmd, 1800)
+
+    if (
+        not os.path.exists(final_video)
+        or os.path.getsize(final_video) < 100_000
+    ):
+        raise RuntimeError("Video đầu ra không hợp lệ.")
+
+    print(
+        f" -> Xuất video thành công: {final_video}"
+    )
+
+    return final_video
+    # ================= EMPLOYEE 5: YOUTUBE PUBLISHER =================
+
+def agent_publisher(video_path, script):
+    print("[5/5] Nhân viên Đăng YouTube...")
+
+    if not all([
+        YT_CLIENT_ID,
+        YT_CLIENT_SECRET,
+        YT_REFRESH_TOKEN
+    ]):
+        print(" -> Chưa cấu hình YouTube OAuth.")
+        print(" -> Video đã lưu tại:", video_path)
+        return
+
+    credentials = Credentials(
+        token=None,
+        refresh_token=YT_REFRESH_TOKEN,
+        token_uri="https://oauth2.googleapis.com/token",
+        client_id=YT_CLIENT_ID,
+        client_secret=YT_CLIENT_SECRET,
+        scopes=[
+            "https://www.googleapis.com/auth/youtube.upload"
+        ]
+    )
+
+    youtube = build(
+        "youtube",
+        "v3",
+        credentials=credentials,
+        cache_discovery=False
+    )
+
+    body = {
+        "snippet": {
+            "title": script["youtube_title"][:95],
+            "description": script["youtube_description"],
+            "tags": script.get("tags", []),
+            "categoryId": "1"
+        },
+        "status": {
+            "privacyStatus": "private",
+            "selfDeclaredMadeForKids": False
+        }
+    }
+
+    media = MediaFileUpload(
+        video_path,
+        chunksize=8 * 1024 * 1024,
+        resumable=True,
+        mimetype="video/mp4"
+    )
+
+    request = youtube.videos().insert(
+        part="snippet,status",
+        body=body,
+        media_body=media
+    )
+
+    response = None
+
+    while response is None:
+        status, response = request.next_chunk()
+
+        if status:
+            print(
+                f" -> Upload: {int(status.progress() * 100)}%"
+            )
+
+    video_id = response.get("id")
+
+    if not video_id:
+        raise RuntimeError("Không nhận được Video ID.")
+
+    print(" -> Upload thành công!")
+    print(
+        f" -> https://www.youtube.com/watch?v={video_id}"
+    )
+    print(" -> Video đang ở chế độ riêng tư.")
+
+
+# ================= MAIN =================
+
+def main():
+    print("=" * 55)
+    print("VAN PHONG AI - 5 NHAN VIEN")
+    print("=" * 55)
+
+    if not GEMINI_API_KEY:
+        raise RuntimeError("Thiếu GEMINI_API_KEY!")
+
+    check_environment()
+
+    client = genai.Client(
+        api_key=GEMINI_API_KEY,
+        http_options={"timeout": 120000}
+    )
+
+    history = load_history()
+
+    candidates = agent_hunter(history)
+
+    chosen, raw_video, frames = agent_director(
+        candidates
+    )
+
+    script = agent_scriptwriter(
+        client,
+        chosen,
+        frames
+    )
+
+    video_path = agent_editor(
+        raw_video,
+        script
+    )
+
+    agent_publisher(
+        video_path,
+        script
+    )
+
+    history.append(chosen["id"])
+    save_history(history)
+
+    print("=" * 55)
+    print("HOAN TAT CA LAM VIEC!")
+    print("Video:", video_path)
+    print("=" * 55)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+
+    except KeyboardInterrupt:
+        print("Đã dừng chương trình.")
+
+    except Exception as e:
+        logging.exception(
+            "CHƯƠNG TRÌNH GẶP LỖI: %s", e
+        )
+        raise
