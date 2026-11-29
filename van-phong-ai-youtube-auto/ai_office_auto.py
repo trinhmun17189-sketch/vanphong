@@ -4,6 +4,7 @@ import json
 import subprocess
 import asyncio
 import requests
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
@@ -22,69 +23,41 @@ HISTORY_FILE = "uploaded_ids.txt"
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-SCOPES = [
-    "https://www.googleapis.com/auth/youtube.upload",
-    "https://www.googleapis.com/auth/youtube.readonly",
-]
+
+def setup_cookies():
+    """Tự động xuất biến môi trường YT_COOKIES thành file cookies.txt nếu có."""
+    yt_cookies = os.environ.get("YT_COOKIES", "").strip()
+    if yt_cookies and not os.path.exists("cookies.txt"):
+        with open("cookies.txt", "w", encoding="utf-8") as f:
+            f.write(yt_cookies)
 
 
 def get_youtube_service():
-    """Tự động nhận diện token.json, JSON secret, hoặc bộ 3 CLIENT_ID / CLIENT_SECRET / REFRESH_TOKEN."""
+    """Khởi tạo YouTube API chuẩn theo đúng scope gốc của token (tránh lỗi invalid_scope)."""
     creds = None
 
-    # 1. Tìm file token.json ở thư mục hiện tại hoặc thư mục cha
-    for path in ["token.json", "../token.json", "youtube_token.json", "../youtube_token.json"]:
+    for path in ["token.json", "../token.json"]:
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as f:
-                creds = Credentials.from_authorized_user_info(json.load(f), scopes=SCOPES)
+                creds = Credentials.from_authorized_user_info(json.load(f))
             break
 
-    # 2. Tìm biến môi trường dạng JSON
     if creds is None:
-        for env_name in ["YOUTUBE_TOKEN_JSON", "YOUTUBE_TOKEN", "TOKEN_JSON", "GOOGLE_TOKEN_JSON", "YT_TOKEN_JSON"]:
-            val = os.environ.get(env_name)
-            if val:
-                creds = Credentials.from_authorized_user_info(json.loads(val), scopes=SCOPES)
-                break
-
-    # 3. Tìm bộ 3 biến môi trường riêng lẻ (CLIENT_ID, CLIENT_SECRET, REFRESH_TOKEN)
-    if creds is None:
-        client_id = (
-            os.environ.get("YOUTUBE_CLIENT_ID")
-            or os.environ.get("YT_CLIENT_ID")
-            or os.environ.get("GOOGLE_CLIENT_ID")
-            or os.environ.get("CLIENT_ID")
-        )
-        client_secret = (
-            os.environ.get("YOUTUBE_CLIENT_SECRET")
-            or os.environ.get("YT_CLIENT_SECRET")
-            or os.environ.get("GOOGLE_CLIENT_SECRET")
-            or os.environ.get("CLIENT_SECRET")
-        )
-        refresh_token = (
-            os.environ.get("YOUTUBE_REFRESH_TOKEN")
-            or os.environ.get("YT_REFRESH_TOKEN")
-            or os.environ.get("GOOGLE_REFRESH_TOKEN")
-            or os.environ.get("REFRESH_TOKEN")
-        )
+        client_id = os.environ.get("YT_CLIENT_ID") or os.environ.get("YOUTUBE_CLIENT_ID")
+        client_secret = os.environ.get("YT_CLIENT_SECRET") or os.environ.get("YOUTUBE_CLIENT_SECRET")
+        refresh_token = os.environ.get("YT_REFRESH_TOKEN") or os.environ.get("YOUTUBE_REFRESH_TOKEN")
         if client_id and client_secret and refresh_token:
+            # Không truyền ép scopes để Google dùng đúng scope gốc đã cấp cho refresh_token
             creds = Credentials(
                 token=None,
                 refresh_token=refresh_token,
                 token_uri="https://oauth2.googleapis.com/token",
                 client_id=client_id,
                 client_secret=client_secret,
-                scopes=SCOPES,
             )
 
     if creds is None:
-        related_keys = [
-            k for k in os.environ.keys()
-            if any(w in k.upper() for w in ["YOUTUBE", "YT_", "TOKEN", "GOOGLE", "CLIENT", "REFRESH"])
-        ]
-        raise RuntimeError(
-            f"Chưa tìm thấy thông tin đăng nhập YouTube. Các biến môi trường liên quan đang có: {related_keys}"
-        )
+        raise RuntimeError("Không tìm thấy YT_CLIENT_ID / YT_CLIENT_SECRET / YT_REFRESH_TOKEN.")
 
     if not creds.valid and creds.refresh_token:
         creds.refresh(Request())
@@ -104,48 +77,56 @@ def save_uploaded_id(video_id):
         f.write(f"{video_id}\n")
 
 
-def find_trending_video(youtube):
-    """Tự động tìm video mới nhất / xu hướng nhất trên YouTube chưa từng đăng."""
+def find_trending_video():
+    """Tự động quét video mới & xu hướng nhất trên YouTube không tốn quota API."""
     uploaded = load_uploaded_ids()
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
 
-    if SEARCH_QUERY.strip():
-        published_after = (datetime.now(timezone.utc) - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        req = youtube.search().list(
-            part="snippet",
-            q=SEARCH_QUERY,
-            type="video",
-            order="viewCount",
-            publishedAfter=published_after,
-            videoDuration="medium",
-            maxResults=20,
-        )
-        res = req.execute()
-        for item in res.get("items", []):
-            vid = item["id"]["videoId"]
-            if vid not in uploaded:
-                return {
-                    "id": vid,
-                    "title": item["snippet"]["title"],
-                    "url": f"https://www.youtube.com/watch?v={vid}",
-                }
-    else:
-        req = youtube.videos().list(
-            part="snippet,contentDetails",
-            chart="mostPopular",
-            regionCode=REGION_CODE,
-            maxResults=25,
-        )
-        res = req.execute()
-        for item in res.get("items", []):
-            vid = item["id"]
-            if vid not in uploaded:
-                return {
-                    "id": vid,
-                    "title": item["snippet"]["title"],
-                    "url": f"https://www.youtube.com/watch?v={vid}",
-                }
+    # Cách 1: Dùng yt-dlp quét trực tiếp danh sách tìm kiếm mới nhất / xu hướng
+    target_url = (
+        f"ytsearch15:{SEARCH_QUERY}"
+        if SEARCH_QUERY.strip()
+        else f"https://www.youtube.com/feed/trending?gl={REGION_CODE}"
+    )
+    cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--playlist-end", "20", target_url]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode == 0 and res.stdout.strip():
+        try:
+            data = json.loads(res.stdout)
+            entries = data.get("entries", [])
+            for item in entries:
+                vid = item.get("id")
+                title = item.get("title") or f"Video Trending {vid}"
+                duration = item.get("duration") or 0
+                # Bỏ qua Shorts dưới 60s để cắt đủ đoạn hấp dẫn tầm 5 phút
+                if vid and len(vid) == 11 and vid not in uploaded and (duration == 0 or duration >= 90):
+                    return {
+                        "id": vid,
+                        "title": title,
+                        "url": f"https://www.youtube.com/watch?v={vid}",
+                    }
+        except Exception as e:
+            print(f"Cảnh báo parse playlist: {e}")
 
-    raise RuntimeError("Không tìm thấy video xu hướng mới nào chưa đăng.")
+    # Cách 2: Dự phòng quét từ Piped / Invidious Trending API công khai
+    for api_base in ["https://pipedapi.kavin.rocks", "https://pipedapi.tokhmi.xyz"]:
+        try:
+            r = requests.get(f"{api_base}/trending?region={REGION_CODE}", headers=headers, timeout=15)
+            if r.status_code == 200:
+                for item in r.json():
+                    url_part = item.get("url", "")
+                    if "/watch?v=" in url_part:
+                        vid = url_part.split("v=")[-1][:11]
+                        if vid not in uploaded and item.get("duration", 0) >= 90:
+                            return {
+                                "id": vid,
+                                "title": item.get("title", "Video Xu Hướng"),
+                                "url": f"https://www.youtube.com/watch?v={vid}",
+                            }
+        except Exception:
+            continue
+
+    raise RuntimeError("Không lấy được danh sách video xu hướng mới nào chưa đăng.")
 
 
 def download_video_5min(url, raw_path):
@@ -298,10 +279,11 @@ def upload_to_youtube(youtube, video_path, meta):
 
 
 def main():
+    setup_cookies()
     youtube = get_youtube_service()
 
     print("1. Đang tìm video mới nhất / xu hướng nhất trên YouTube...")
-    video = find_trending_video(youtube)
+    video = find_trending_video()
     print(f"-> Chọn video: {video['title']} ({video['url']})")
 
     raw_path = os.path.join(OUTPUT_DIR, "raw_input.mp4")
