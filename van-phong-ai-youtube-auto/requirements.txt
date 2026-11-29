@@ -1,7 +1,8 @@
-google-genai>=1.0.0
-feedparser>=6.0.11
-requests>=2.31.0
-edge-tts>=6.1.12
-google-api-python-client>=2.140.0
-google-auth-oauthlib>=1.2.1
+google-genai
+edge-tts
 pillow
+requests
+yt-dlp
+google-auth
+google-auth-oauthlib
+google-api-python-client
