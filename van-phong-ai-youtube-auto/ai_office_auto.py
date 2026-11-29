@@ -13,12 +13,18 @@ from googleapiclient.http import MediaFileUpload
 
 # ================== CẤU HÌNH NHANH ==================
 DURATION_SECONDS = 300          # Cắt đúng 5 phút (300 giây)
-REGION_CODE = "VN"              # Xu hướng tại Việt Nam ("US" nếu muốn xu hướng Mỹ)
-SEARCH_QUERY = ""               # Để trống = lấy Top Trending YouTube; điền "stickman animation" nếu chỉ lấy Stickman xu hướng
+SEARCH_QUERY = "xu hướng việt nam mới nhất 2026"  # Đổi thành "stickman animation" nếu chỉ lấy Stickman
 PRIVACY_STATUS = "public"       # "public" (công khai) hoặc "unlisted" (không công khai)
 TTS_VOICE = "vi-VN-NamMinhNeural"
 OUTPUT_DIR = "output"
 HISTORY_FILE = "uploaded_ids.txt"
+
+# Danh sách kênh dự phòng qua YouTube RSS (không bao giờ bị chặn)
+FALLBACK_CHANNELS = [
+    "UCbKWv2x9t6u8yZoB3KcPtnw",  # Alan Becker (Stickman)
+    "UCX6OQ3DkcsbYNE6H8uQQuVA",  # MrBeast
+    "UC-lHJZR3Gqxm24_Vd_AJ5Yw",  # PewDiePie
+]
 # ====================================================
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
@@ -33,7 +39,7 @@ def setup_cookies():
 
 
 def get_youtube_service():
-    """Khởi tạo YouTube API chuẩn theo đúng scope gốc của token (tránh lỗi invalid_scope)."""
+    """Khởi tạo YouTube API chuẩn theo đúng scope gốc của token."""
     creds = None
 
     for path in ["token.json", "../token.json"]:
@@ -47,7 +53,6 @@ def get_youtube_service():
         client_secret = os.environ.get("YT_CLIENT_SECRET") or os.environ.get("YOUTUBE_CLIENT_SECRET")
         refresh_token = os.environ.get("YT_REFRESH_TOKEN") or os.environ.get("YOUTUBE_REFRESH_TOKEN")
         if client_id and client_secret and refresh_token:
-            # Không truyền ép scopes để Google dùng đúng scope gốc đã cấp cho refresh_token
             creds = Credentials(
                 token=None,
                 refresh_token=refresh_token,
@@ -78,27 +83,27 @@ def save_uploaded_id(video_id):
 
 
 def find_trending_video():
-    """Tự động quét video mới & xu hướng nhất trên YouTube không tốn quota API."""
+    """Tìm video mới/xu hướng nhất qua yt-dlp search, dự phòng bằng YouTube RSS Feed."""
     uploaded = load_uploaded_ids()
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    cookie_args = ["--cookies", "cookies.txt"] if os.path.exists("cookies.txt") else []
 
-    # Cách 1: Dùng yt-dlp quét trực tiếp danh sách tìm kiếm mới nhất / xu hướng
-    target_url = (
-        f"ytsearch15:{SEARCH_QUERY}"
-        if SEARCH_QUERY.strip()
-        else f"https://www.youtube.com/feed/trending?gl={REGION_CODE}"
-    )
-    cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--playlist-end", "20", target_url]
+    # Cách 1: Tìm bằng yt-dlp ytsearch
+    query = SEARCH_QUERY.strip() or "trending vietnam"
+    cmd = [
+        "yt-dlp",
+        "--flat-playlist",
+        "--dump-single-json",
+        *cookie_args,
+        f"ytsearch15:{query}",
+    ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode == 0 and res.stdout.strip():
         try:
             data = json.loads(res.stdout)
-            entries = data.get("entries", [])
-            for item in entries:
+            for item in data.get("entries", []):
                 vid = item.get("id")
-                title = item.get("title") or f"Video Trending {vid}"
+                title = item.get("title") or f"Video Xu Hướng {vid}"
                 duration = item.get("duration") or 0
-                # Bỏ qua Shorts dưới 60s để cắt đủ đoạn hấp dẫn tầm 5 phút
                 if vid and len(vid) == 11 and vid not in uploaded and (duration == 0 or duration >= 90):
                     return {
                         "id": vid,
@@ -106,27 +111,34 @@ def find_trending_video():
                         "url": f"https://www.youtube.com/watch?v={vid}",
                     }
         except Exception as e:
-            print(f"Cảnh báo parse playlist: {e}")
+            print(f"Cảnh báo parse ytsearch: {e}")
 
-    # Cách 2: Dự phòng quét từ Piped / Invidious Trending API công khai
-    for api_base in ["https://pipedapi.kavin.rocks", "https://pipedapi.tokhmi.xyz"]:
+    # Cách 2: Dự phòng qua YouTube RSS Feed công khai (100% không bị chặn)
+    print(">> Chuyển sang lấy video mới nhất từ YouTube RSS Feed...")
+    ns = {"atom": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
+    for channel_id in FALLBACK_CHANNELS:
         try:
-            r = requests.get(f"{api_base}/trending?region={REGION_CODE}", headers=headers, timeout=15)
+            r = requests.get(
+                f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}",
+                timeout=15,
+            )
             if r.status_code == 200:
-                for item in r.json():
-                    url_part = item.get("url", "")
-                    if "/watch?v=" in url_part:
-                        vid = url_part.split("v=")[-1][:11]
-                        if vid not in uploaded and item.get("duration", 0) >= 90:
-                            return {
-                                "id": vid,
-                                "title": item.get("title", "Video Xu Hướng"),
-                                "url": f"https://www.youtube.com/watch?v={vid}",
-                            }
-        except Exception:
-            continue
+                root = ET.fromstring(r.text)
+                for entry in root.findall("atom:entry", ns):
+                    vid_el = entry.find("yt:videoId", ns)
+                    title_el = entry.find("atom:title", ns)
+                    if vid_el is not None and vid_el.text not in uploaded:
+                        vid = vid_el.text.strip()
+                        title = title_el.text.strip() if title_el is not None else f"Video Hot {vid}"
+                        return {
+                            "id": vid,
+                            "title": title,
+                            "url": f"https://www.youtube.com/watch?v={vid}",
+                        }
+        except Exception as e:
+            print(f"Cảnh báo RSS kênh {channel_id}: {e}")
 
-    raise RuntimeError("Không lấy được danh sách video xu hướng mới nào chưa đăng.")
+    raise RuntimeError("Không lấy được danh sách video mới nào chưa đăng.")
 
 
 def download_video_5min(url, raw_path):
