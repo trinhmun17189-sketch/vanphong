@@ -36,12 +36,29 @@ VOICE_FILE = OUTPUT_DIR / "voice.mp3"
 FINAL_VIDEO = OUTPUT_DIR / "final_short.mp4"
 
 
-def get_ytdlp_auth_args() -> list[str]:
-    """Tự động nạp YT_COOKIES từ GitHub Secrets nếu có."""
-    cookies_content = os.getenv("YT_COOKIES", "").strip()
-    if cookies_content:
-        COOKIES_FILE.write_text(cookies_content + "\n", encoding="utf-8")
-        return ["--cookies", str(COOKIES_FILE)]
+def prepare_cookies_file() -> Path | None:
+    """Chuẩn hóa nội dung YT_COOKIES thành file Netscape hợp lệ nếu có."""
+    raw = os.getenv("YT_COOKIES", "").strip()
+    if not raw:
+        return None
+
+    lines = [line.strip("\r") for line in raw.splitlines() if line.strip()]
+    if not lines:
+        return None
+
+    # Nếu người dùng dán thiếu header Netscape thì bổ sung để yt-dlp đọc chuẩn
+    if not lines[0].startswith("# Netscape HTTP Cookie File"):
+        lines.insert(0, "# Netscape HTTP Cookie File")
+
+    COOKIES_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return COOKIES_FILE
+
+
+def get_ytdlp_auth_args(use_cookies: bool = True) -> list[str]:
+    """Lấy tham số xác thực cho yt-dlp (ưu tiên cookies hợp lệ, fallback android,ios)."""
+    cookie_path = prepare_cookies_file() if use_cookies else None
+    if cookie_path and cookie_path.exists():
+        return ["--cookies", str(cookie_path)]
     return ["--extractor-args", "youtube:player_client=android,ios"]
 
 
@@ -65,37 +82,95 @@ def save_posted_id(video_id: str) -> None:
     )
 
 
-def fetch_latest_short() -> dict:
-    """Tự quét video Shorts từ danh sách chủ đề ngẫu nhiên trên YouTube."""
-    posted_ids = set(load_posted_ids())
-    auth_args = get_ytdlp_auth_args()
-    topics = SEARCH_TOPICS.copy()
-    random.shuffle(topics)
-
-    chosen = None
+def _run_ytdlp_search(query: str) -> tuple[list[dict], str]:
+    """Quét danh sách video theo từ khóa; nếu cookies lỗi thì thử lại bằng android,ios."""
     last_err = ""
-    for topic in topics:
-        query = f"ytsearch15:{topic}"
-        print(f"[1/5] Đang quét Shorts: {topic}")
+    for use_cookies in (True, False):
+        auth_args = get_ytdlp_auth_args(use_cookies=use_cookies)
+        if not use_cookies and not os.getenv("YT_COOKIES", "").strip():
+            break
 
         cmd_list = [
             "yt-dlp",
             "--flat-playlist",
             "--dump-json",
+            "--no-warnings",
             *auth_args,
             query,
         ]
         res = subprocess.run(cmd_list, capture_output=True, text=True, check=False)
-        if res.returncode != 0:
-            last_err = (res.stderr or "").strip().splitlines()[-1] if res.stderr else "Không rõ lỗi"
+        if res.returncode == 0 and res.stdout.strip():
+            items = []
+            for line in res.stdout.splitlines():
+                if line.strip():
+                    items.append(json.loads(line))
+            return items, ""
+
+        err_lines = [l.strip() for l in (res.stderr or "").splitlines() if l.strip()]
+        last_err = err_lines[-1] if err_lines else "Không rõ lỗi quét"
+        if use_cookies:
+            print("-> Cookies không quét được danh sách, thử chế độ dự phòng...")
+
+    return [], last_err
+
+
+def _download_video_with_fallback(url: str) -> tuple[bool, str]:
+    """Tải video bằng nhiều phương án client để tránh lỗi xác thực bot."""
+    if RAW_VIDEO.exists():
+        RAW_VIDEO.unlink()
+
+    attempts: list[list[str]] = []
+    if prepare_cookies_file():
+        attempts.append(["--cookies", str(COOKIES_FILE)])
+    attempts.extend([
+        ["--extractor-args", "youtube:player_client=android,ios"],
+        ["--extractor-args", "youtube:player_client=mweb"],
+        ["--extractor-args", "youtube:player_client=tv_embedded"],
+    ])
+
+    last_stderr = ""
+    for idx, extra_args in enumerate(attempts, start=1):
+        cmd_dl = [
+            "yt-dlp",
+            "-f", "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+            "--merge-output-format", "mp4",
+            "--no-warnings",
+            *extra_args,
+            "-o", str(RAW_VIDEO),
+            url,
+        ]
+        dl = subprocess.run(cmd_dl, capture_output=True, text=True, check=False)
+        if dl.returncode == 0 and RAW_VIDEO.exists() and RAW_VIDEO.stat().st_size > 0:
+            return True, ""
+
+        if RAW_VIDEO.exists():
+            RAW_VIDEO.unlink()
+        err_lines = [l.strip() for l in (dl.stderr or "").splitlines() if l.strip()]
+        last_stderr = "\n".join(err_lines[-6:]) if err_lines else "Lỗi không xác định"
+        print(f"-> Lần tải {idx}/{len(attempts)} chưa thành công, thử phương án khác...")
+
+    return False, last_stderr
+
+
+def fetch_latest_short() -> dict:
+    """Tự quét và tải 1 video Shorts phù hợp từ danh sách chủ đề ngẫu nhiên."""
+    posted_ids = set(load_posted_ids())
+    topics = SEARCH_TOPICS.copy()
+    random.shuffle(topics)
+
+    last_err = ""
+    for topic in topics:
+        query = f"ytsearch15:{topic}"
+        print(f"[1/5] Đang quét Shorts: {topic}")
+
+        items, err = _run_ytdlp_search(query)
+        if err:
+            last_err = err
             print(f"-> Bỏ qua '{topic}': {last_err}")
             continue
 
         candidates = []
-        for line in res.stdout.splitlines():
-            if not line.strip():
-                continue
-            item = json.loads(line)
+        for item in items:
             vid = item.get("id")
             duration = item.get("duration") or 0
             if not vid or vid in posted_ids:
@@ -108,32 +183,17 @@ def fetch_latest_short() -> dict:
                 "url": f"https://www.youtube.com/watch?v={vid}",
             })
 
-        if candidates:
-            chosen = random.choice(candidates[:5])
-            break
+        random.shuffle(candidates)
+        for chosen in candidates[:4]:
+            print(f"-> Thử tải: {chosen['title']} ({chosen['url']})")
+            ok, dl_err = _download_video_with_fallback(chosen["url"])
+            if ok:
+                print(f"-> Đã tải xong: {RAW_VIDEO}")
+                return chosen
+            last_err = dl_err
+            print(f"-> Video này bị chặn tải, chuyển sang video khác...")
 
-    if not chosen:
-        raise RuntimeError(f"Không tìm thấy video Shorts phù hợp. Lỗi cuối: {last_err}")
-
-    print(f"-> Đã chọn: {chosen['title']} ({chosen['url']})")
-
-    if RAW_VIDEO.exists():
-        RAW_VIDEO.unlink()
-
-    cmd_dl = [
-        "yt-dlp",
-        "-f", "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-        "--merge-output-format", "mp4",
-        *auth_args,
-        "-o", str(RAW_VIDEO),
-        chosen["url"],
-    ]
-    dl = subprocess.run(cmd_dl, capture_output=True, text=True, check=False)
-    if dl.returncode != 0 or not RAW_VIDEO.exists():
-        raise RuntimeError(f"Lỗi tải video:\n{dl.stderr}")
-
-    print(f"-> Đã tải xong: {RAW_VIDEO}")
-    return chosen
+    raise RuntimeError(f"Không tải được video Shorts nào. Chi tiết lỗi:\n{last_err}")
 
 
 def generate_script_and_metadata(source_title: str) -> dict:
