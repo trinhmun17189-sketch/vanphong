@@ -5,7 +5,6 @@ import subprocess
 import asyncio
 import requests
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta, timezone
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
@@ -13,15 +12,14 @@ from googleapiclient.http import MediaFileUpload
 
 # ================== CẤU HÌNH NHANH ==================
 DURATION_SECONDS = 300          # Cắt đúng 5 phút (300 giây)
-SEARCH_QUERY = "xu hướng việt nam mới nhất 2026"  # Đổi thành "stickman animation" nếu chỉ lấy Stickman
+SEARCH_QUERY = "xu hướng việt nam mới nhất 2026"
 PRIVACY_STATUS = "public"       # "public" (công khai) hoặc "unlisted" (không công khai)
 TTS_VOICE = "vi-VN-NamMinhNeural"
 OUTPUT_DIR = "output"
 HISTORY_FILE = "uploaded_ids.txt"
 
-# Danh sách kênh dự phòng qua YouTube RSS (không bao giờ bị chặn)
 FALLBACK_CHANNELS = [
-    "UCbKWv2x9t6u8yZoB3KcPtnw",  # Alan Becker (Stickman)
+    "UCbKWv2x9t6u8yZoB3KcPtnw",  # Alan Becker
     "UCX6OQ3DkcsbYNE6H8uQQuVA",  # MrBeast
     "UC-lHJZR3Gqxm24_Vd_AJ5Yw",  # PewDiePie
 ]
@@ -31,17 +29,15 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 
 def setup_cookies():
-    """Tự động xuất biến môi trường YT_COOKIES thành file cookies.txt nếu có."""
+    """Luôn ghi đè cookies.txt từ secret YT_COOKIES nếu có (tránh dùng nhầm file cũ hết hạn)."""
     yt_cookies = os.environ.get("YT_COOKIES", "").strip()
-    if yt_cookies and not os.path.exists("cookies.txt"):
+    if yt_cookies:
         with open("cookies.txt", "w", encoding="utf-8") as f:
             f.write(yt_cookies)
 
 
 def get_youtube_service():
-    """Khởi tạo YouTube API chuẩn theo đúng scope gốc của token."""
     creds = None
-
     for path in ["token.json", "../token.json"]:
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as f:
@@ -82,20 +78,14 @@ def save_uploaded_id(video_id):
         f.write(f"{video_id}\n")
 
 
-def find_trending_video():
-    """Tìm video mới/xu hướng nhất qua yt-dlp search, dự phòng bằng YouTube RSS Feed."""
+def get_candidate_videos():
+    """Trả về danh sách nhiều video ứng viên để nếu 1 video bị chặn IP thì tự thử video kế tiếp."""
     uploaded = load_uploaded_ids()
-    cookie_args = ["--cookies", "cookies.txt"] if os.path.exists("cookies.txt") else []
+    candidates = []
+    seen = set()
 
-    # Cách 1: Tìm bằng yt-dlp ytsearch
     query = SEARCH_QUERY.strip() or "trending vietnam"
-    cmd = [
-        "yt-dlp",
-        "--flat-playlist",
-        "--dump-single-json",
-        *cookie_args,
-        f"ytsearch15:{query}",
-    ]
+    cmd = ["yt-dlp", "--flat-playlist", "--dump-single-json", f"ytsearch15:{query}"]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode == 0 and res.stdout.strip():
         try:
@@ -104,101 +94,160 @@ def find_trending_video():
                 vid = item.get("id")
                 title = item.get("title") or f"Video Xu Hướng {vid}"
                 duration = item.get("duration") or 0
-                if vid and len(vid) == 11 and vid not in uploaded and (duration == 0 or duration >= 90):
-                    return {
-                        "id": vid,
-                        "title": title,
-                        "url": f"https://www.youtube.com/watch?v={vid}",
-                    }
-        except Exception as e:
-            print(f"Cảnh báo parse ytsearch: {e}")
+                if vid and len(vid) == 11 and vid not in uploaded and vid not in seen and (duration == 0 or duration >= 90):
+                    seen.add(vid)
+                    candidates.append({"id": vid, "title": title, "url": f"https://www.youtube.com/watch?v={vid}"})
+        except Exception:
+            pass
 
-    # Cách 2: Dự phòng qua YouTube RSS Feed công khai (100% không bị chặn)
-    print(">> Chuyển sang lấy video mới nhất từ YouTube RSS Feed...")
     ns = {"atom": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
     for channel_id in FALLBACK_CHANNELS:
         try:
-            r = requests.get(
-                f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}",
-                timeout=15,
-            )
+            r = requests.get(f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}", timeout=15)
             if r.status_code == 200:
                 root = ET.fromstring(r.text)
                 for entry in root.findall("atom:entry", ns):
                     vid_el = entry.find("yt:videoId", ns)
                     title_el = entry.find("atom:title", ns)
-                    if vid_el is not None and vid_el.text not in uploaded:
+                    if vid_el is not None:
                         vid = vid_el.text.strip()
-                        title = title_el.text.strip() if title_el is not None else f"Video Hot {vid}"
-                        return {
-                            "id": vid,
-                            "title": title,
-                            "url": f"https://www.youtube.com/watch?v={vid}",
-                        }
-        except Exception as e:
-            print(f"Cảnh báo RSS kênh {channel_id}: {e}")
+                        if vid not in uploaded and vid not in seen:
+                            seen.add(vid)
+                            title = title_el.text.strip() if title_el is not None else f"Video Hot {vid}"
+                            candidates.append({"id": vid, "title": title, "url": f"https://www.youtube.com/watch?v={vid}"})
+        except Exception:
+            continue
 
-    raise RuntimeError("Không lấy được danh sách video mới nào chưa đăng.")
+    if not candidates:
+        raise RuntimeError("Không tìm thấy video ứng viên nào chưa đăng.")
+    return candidates
 
 
-def download_video_5min(url, raw_path):
-    """Tải video có 3 lớp dự phòng chống chặn bot và tự giới hạn 5 phút."""
-    cookie_args = ["--cookies", "cookies.txt"] if os.path.exists("cookies.txt") else []
-
-    cmd1 = [
-        "yt-dlp",
-        "--extractor-args", "youtube:player_client=android_vr,ios,tv_embedded",
-        "--download-sections", f"*0-{DURATION_SECONDS}",
-        "-f", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/18",
-        "--merge-output-format", "mp4",
-        "-o", raw_path,
-        *cookie_args,
-        url,
+def download_via_piped_or_invidious(video_id, raw_path):
+    """Lấy luồng MP4 trực tiếp qua các server Piped/Invidious không cần cookies."""
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+    piped_instances = [
+        "https://pipedapi.kavin.rocks",
+        "https://pipedapi.adminforge.de",
+        "https://api.piped.private.coffee",
+        "https://pipedapi.drgns.space",
     ]
-    print(">> [1/3] Đang tải bằng yt-dlp (android_vr/ios)...")
-    if subprocess.run(cmd1).returncode == 0 and os.path.exists(raw_path):
-        return raw_path
+    for base in piped_instances:
+        try:
+            r = requests.get(f"{base}/streams/{video_id}", headers=headers, timeout=15)
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            # Ưu tiên videoStreams có sẵn tiếng (videoOnly == False)
+            streams = [
+                s for s in data.get("videoStreams", [])
+                if not s.get("videoOnly", True) and s.get("url") and "mp4" in s.get("mimeType", "")
+            ]
+            if streams:
+                stream_url = streams[0]["url"]
+                with requests.get(stream_url, headers=headers, stream=True, timeout=90) as resp:
+                    if resp.status_code == 200:
+                        with open(raw_path, "wb") as f:
+                            for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                                if chunk:
+                                    f.write(chunk)
+                        if os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
+                            return True
+        except Exception:
+            continue
 
+    invidious_instances = [
+        "https://inv.nadeko.net",
+        "https://invidious.nerdvpn.de",
+        "https://yewtu.be",
+    ]
+    for base in invidious_instances:
+        try:
+            r = requests.get(f"{base}/api/v1/videos/{video_id}", headers=headers, timeout=15)
+            if r.status_code != 200:
+                continue
+            formats = r.json().get("formatStreams", [])
+            mp4s = [f for f in formats if "mp4" in f.get("type", "") and f.get("url")]
+            if mp4s:
+                with requests.get(mp4s[0]["url"], headers=headers, stream=True, timeout=90) as resp:
+                    if resp.status_code == 200:
+                        with open(raw_path, "wb") as f:
+                            for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                                if chunk:
+                                    f.write(chunk)
+                        if os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
+                            return True
+        except Exception:
+            continue
+    return False
+
+
+def download_video_5min(video, raw_path):
+    """Tải video bằng 4 phương pháp liên hoàn (có cookies, không cookies, Piped/Invidious)."""
+    url = video["url"]
+    vid = video["id"]
+    if os.path.exists(raw_path):
+        os.remove(raw_path)
+
+    # Lớp 1: yt-dlp kèm cookies.txt (nếu có)
+    if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 50:
+        print(">> [1/4] Thử tải bằng yt-dlp + cookies.txt...")
+        cmd1 = [
+            "yt-dlp",
+            "--cookies", "cookies.txt",
+            "--extractor-args", "youtube:player_client=web,mweb",
+            "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
+            "-o", raw_path,
+            url,
+        ]
+        if subprocess.run(cmd1).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
+            return True
+
+    # Lớp 2: yt-dlp không dùng cookies (tránh lỗi cookies hết hạn) với client tv / android_vr
+    print(">> [2/4] Thử tải bằng yt-dlp (tv/android_vr không cookies)...")
     cmd2 = [
         "yt-dlp",
-        "--extractor-args", "youtube:player_client=mweb,web_safari",
-        "-f", "18/best[ext=mp4]",
+        "--extractor-args", "youtube:player_client=tv,android_vr",
+        "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
         "-o", raw_path,
-        *cookie_args,
         url,
     ]
-    print(">> [2/3] Thử dự phòng yt-dlp (mweb)...")
-    if subprocess.run(cmd2).returncode == 0 and os.path.exists(raw_path):
-        return raw_path
+    if subprocess.run(cmd2).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
+        return True
 
-    print(">> [3/3] Thử dự phòng qua Cobalt API...")
-    resp = requests.post(
-        "https://api.cobalt.tools/",
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0",
-        },
-        json={"url": url, "videoQuality": "720"},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    dl_url = resp.json().get("url")
-    if not dl_url:
-        raise RuntimeError(f"Cobalt không trả về link tải: {resp.text}")
+    # Lớp 3: Tải qua Piped / Invidious API (không đụng trực tiếp YouTube)
+    print(">> [3/4] Thử tải qua Piped / Invidious...")
+    if download_via_piped_or_invidious(vid, raw_path):
+        return True
 
-    with requests.get(dl_url, stream=True, timeout=120) as r:
-        r.raise_for_status()
-        with open(raw_path, "wb") as f:
-            for chunk in r.iter_content(chunk_size=1024 * 1024):
-                if chunk:
-                    f.write(chunk)
+    # Lớp 4: Thử các Cobalt instance cộng đồng mở
+    print(">> [4/4] Thử tải qua Cobalt mirror...")
+    for cobalt_url in ["https://cobalt-api.meowing.de/", "https://capi.3kh0.net/"]:
+        try:
+            resp = requests.post(
+                cobalt_url,
+                headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
+                json={"url": url, "videoQuality": "720"},
+                timeout=20,
+            )
+            if resp.status_code == 200:
+                dl_url = resp.json().get("url")
+                if dl_url:
+                    with requests.get(dl_url, stream=True, timeout=90) as r:
+                        if r.status_code == 200:
+                            with open(raw_path, "wb") as f:
+                                for chunk in r.iter_content(chunk_size=1024 * 1024):
+                                    if chunk:
+                                        f.write(chunk)
+                            if os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
+                                return True
+        except Exception:
+            continue
 
-    return raw_path
+    return False
 
 
 def generate_metadata_with_gemini(original_title):
-    """Dùng Gemini 2.5 Flash viết tiêu đề, mô tả, tags và lời dẫn mở đầu tiếng Việt."""
     api_key = os.environ.get("GEMINI_API_KEY")
     fallback = {
         "title": f"{original_title[:80]} | Bản Cắt 5 Phút Cực Cuốn",
@@ -245,7 +294,6 @@ async def create_voiceover(text, audio_path):
 
 
 def edit_video_5min(raw_path, voice_path, final_path):
-    """Cắt chuẩn tối đa 5 phút (300s), chuẩn hóa 16:9 720p, trộn giọng AI mở đầu."""
     cmd = [
         "ffmpeg", "-y",
         "-i", raw_path,
@@ -294,19 +342,26 @@ def main():
     setup_cookies()
     youtube = get_youtube_service()
 
-    print("1. Đang tìm video mới nhất / xu hướng nhất trên YouTube...")
-    video = find_trending_video()
-    print(f"-> Chọn video: {video['title']} ({video['url']})")
+    print("1. Đang quét danh sách video xu hướng trên YouTube...")
+    candidates = get_candidate_videos()
 
     raw_path = os.path.join(OUTPUT_DIR, "raw_input.mp4")
     voice_path = os.path.join(OUTPUT_DIR, "intro_voice.mp3")
     final_path = os.path.join(OUTPUT_DIR, "final_5min.mp4")
 
-    print("2. Đang tải video (tối đa 5 phút)...")
-    download_video_5min(video["url"], raw_path)
+    selected_video = None
+    for idx, video in enumerate(candidates[:6], start=1):
+        print(f"2. Thử video #{idx}: {video['title']} ({video['url']})")
+        if download_video_5min(video, raw_path):
+            selected_video = video
+            break
+        print("-> Video này bị chặn tải trên server, tự chuyển sang video tiếp theo...")
+
+    if not selected_video:
+        raise RuntimeError("Cả 6 video ứng viên đều bị chặn tải. Bạn cần cập nhật lại secret YT_COOKIES mới từ trình duyệt.")
 
     print("3. Đang tạo tiêu đề & lời dẫn AI...")
-    meta = generate_metadata_with_gemini(video["title"])
+    meta = generate_metadata_with_gemini(selected_video["title"])
     asyncio.run(create_voiceover(meta["intro_hook"], voice_path))
 
     print("4. Đang dựng & cắt đúng 5 phút bằng FFmpeg...")
@@ -314,7 +369,7 @@ def main():
 
     print("5. Đang đăng lên kênh YouTube...")
     upload_to_youtube(youtube, final_path, meta)
-    save_uploaded_id(video["id"])
+    save_uploaded_id(selected_video["id"])
 
 
 if __name__ == "__main__":
