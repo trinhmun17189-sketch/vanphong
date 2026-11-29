@@ -70,12 +70,12 @@ jobs:
           git push
 
       - name: Luu ban sao video
-        if: success()
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: generated-short-${{ github.run_number }}
-          path: van-phong-ai-youtube-auto/output/final_short.mp4
-          if-no-files-found: error
+          path: van-phong-ai-youtube-auto/output/
+          if-no-files-found: ignore
           retention-days: 7
 
       - name: Luu log khi that bai
