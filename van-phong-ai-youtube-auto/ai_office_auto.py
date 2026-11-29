@@ -331,6 +331,7 @@ def agent_hunter(history):
 
     candidates = []
 
+    # Tim video YouTube
     for query in queries[:3]:
         candidates.extend(
             search_videos(
@@ -344,6 +345,7 @@ def agent_hunter(history):
         if len(candidates) >= 8:
             break
 
+    # Thu video Bilibili
     for query in ["火柴人 打斗 动画", "火柴人 武侠"]:
         candidates.extend(
             search_videos(
@@ -357,7 +359,7 @@ def agent_hunter(history):
         if len(candidates) >= 12:
             break
 
-            if not candidates:
+    if not candidates:
         print(" -> Không tìm được video online.")
         print(" -> Chuyển sang chế độ video dự phòng.")
 
