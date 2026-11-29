@@ -10,19 +10,20 @@ from pathlib import Path
 
 import edge_tts
 from google import genai
+from google.genai import types
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-# ================= CẤU HÌNH TỰ ĐỘNG LẤY VIDEO & ĐĂNG SHORTS =================
+# ================= CẤU HÌNH HOẠT HÌNH + HOOK ĐẦU VIDEO =================
 SEARCH_TOPICS = [
-    "action fight",
-    "parkour tricks",
-    "satisfying motion",
-    "gaming neon",
-    "street workout",
-    "futuristic technology",
+    "cartoon animation",
+    "3d animation short",
+    "stickman animation",
+    "anime action",
+    "funny cartoon",
+    "retro cartoon",
 ]
 
 VOICE_NAME = "vi-VN-NamMinhNeural"  # Giọng nam tiếng Việt
@@ -80,13 +81,13 @@ def _download_file(url: str, dest: Path) -> bool:
 
 
 def fetch_from_pexels(topic: str, posted_ids: set[str]) -> dict | None:
-    """Lấy video clip từ Pexels API nếu có cấu hình PEXELS_API_KEY."""
+    """Lấy video hoạt hình từ Pexels API nếu có PEXELS_API_KEY."""
     api_key = os.getenv("PEXELS_API_KEY", "").strip()
     if not api_key:
         return None
 
     q = urllib.parse.quote(topic)
-    url = f"https://api.pexels.com/videos/search?query={q}&per_page=15&orientation=portrait"
+    url = f"https://api.pexels.com/videos/search?query={q}&per_page=15"
     req = urllib.request.Request(url, headers={"Authorization": api_key})
     with urllib.request.urlopen(req, timeout=30) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
@@ -103,7 +104,6 @@ def fetch_from_pexels(topic: str, posted_ids: set[str]) -> dict | None:
             f for f in files
             if f.get("file_type") == "video/mp4" and f.get("link")
         ]
-        # Ưu tiên độ phân giải vừa phải để tải nhanh trên GitHub
         mp4_files.sort(key=lambda x: abs((x.get("height") or 1280) - 1280))
         if not mp4_files:
             continue
@@ -112,18 +112,18 @@ def fetch_from_pexels(topic: str, posted_ids: set[str]) -> dict | None:
         if _download_file(chosen_url, RAW_VIDEO):
             return {
                 "id": vid,
-                "title": f"{topic.title()} Clip #{v.get('id')}",
+                "title": f"{topic.title()} #{v.get('id')}",
                 "url": v.get("url", chosen_url),
             }
     return None
 
 
 def fetch_from_archive(topic: str, posted_ids: set[str]) -> dict | None:
-    """Nguồn dự phòng miễn phí không cần API key và không bị chặn bot (Internet Archive)."""
+    """Nguồn mở Internet Archive chuyên tìm clip hoạt hình có sẵn âm thanh gốc."""
     q = urllib.parse.quote(f"({topic}) AND mediatype:movies AND format:MPEG4")
     api_url = (
         f"https://archive.org/advancedsearch.php?q={q}"
-        "&fl[]=identifier&fl[]=title&rows=15&page=1&output=json"
+        "&fl[]=identifier&fl[]=title&rows=20&page=1&output=json"
     )
     req = urllib.request.Request(
         api_url,
@@ -158,7 +158,7 @@ def fetch_from_archive(topic: str, posted_ids: set[str]) -> dict | None:
         for f_info in meta.get("files", []):
             name = f_info.get("name", "")
             size = int(f_info.get("size") or 0)
-            if name.lower().endswith(".mp4") and 200_000 < size < 35_000_000:
+            if name.lower().endswith(".mp4") and 300_000 < size < 40_000_000:
                 mp4_candidates.append(name)
 
         if not mp4_candidates:
@@ -183,35 +183,35 @@ def fetch_from_archive(topic: str, posted_ids: set[str]) -> dict | None:
 
 
 def fetch_latest_short() -> dict:
-    """Tự động tìm và tải video nguồn không bị chặn bot."""
+    """Tự động tìm và tải 1 clip hoạt hình."""
     posted_ids = set(load_posted_ids())
     topics = SEARCH_TOPICS.copy()
     random.shuffle(topics)
 
     for topic in topics:
-        print(f"[1/5] Đang tìm video nguồn chủ đề: {topic}")
-        try:
-            item = fetch_from_pexels(topic, posted_ids)
-            if item:
-                print(f"-> Đã tải từ Pexels: {item['title']}")
-                return item
-        except Exception as exc:
-            print(f"-> Pexels chưa dùng được ({exc}), chuyển sang nguồn mở...")
-
+        print(f"[1/5] Đang tìm clip hoạt hình chủ đề: {topic}", flush=True)
         try:
             item = fetch_from_archive(topic, posted_ids)
             if item:
-                print(f"-> Đã tải từ nguồn mở: {item['title']}")
+                print(f"-> Đã tải hoạt hình (có tiếng gốc): {item['title']}", flush=True)
                 return item
         except Exception as exc:
-            print(f"-> Nguồn mở tạm bận ({exc}), thử chủ đề khác...")
+            print(f"-> Nguồn Archive tạm bận ({exc}), thử Pexels...", flush=True)
 
-    raise RuntimeError("Hiện không tải được video nguồn từ các kênh dự phòng.")
+        try:
+            item = fetch_from_pexels(topic, posted_ids)
+            if item:
+                print(f"-> Đã tải từ Pexels: {item['title']}", flush=True)
+                return item
+        except Exception as exc:
+            print(f"-> Pexels chưa dùng được ({exc}), thử chủ đề khác...", flush=True)
+
+    raise RuntimeError("Hiện không tải được video hoạt hình từ các nguồn.")
 
 
 def generate_script_and_metadata(source_title: str) -> dict:
-    """Dùng Gemini viết kịch bản lồng tiếng ngắn + tiêu đề/mô tả YouTube Shorts."""
-    print("[2/5] Đang tạo kịch bản & tiêu đề bằng Gemini...", flush=True)
+    """Dùng Gemini viết câu dẫn mở đầu (hook) thật cuốn chỉ dài 5-8 giây."""
+    print("[2/5] Đang tạo câu dẫn mở đầu & tiêu đề bằng Gemini...", flush=True)
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if api_key:
         try:
@@ -220,50 +220,54 @@ def generate_script_and_metadata(source_title: str) -> dict:
                 http_options=types.HttpOptions(timeout=20000),
             )
             prompt = f"""
-Bạn là biên tập viên YouTube Shorts tiếng Việt chuyên làm video giải trí cuốn hút.
-Dựa vào chủ đề/tiêu đề video gốc: "{source_title}"
+Bạn là biên tập viên YouTube Shorts hoạt hình tiếng Việt.
+Dựa vào tên clip hoạt hình: "{source_title}"
 
 Hãy trả về ĐÚNG 1 đối tượng JSON (không thêm markdown ```json) gồm các trường:
-- "title": Tiêu đề YouTube Shorts tiếng Việt thật tò mò, dưới 70 ký tự, có kèm #shorts.
-- "description": Mô tả ngắn 2-3 dòng tiếng Việt kèm 4 hashtag liên quan (#shorts #viral #giaitri #xuhuong).
+- "title": Tiêu đề YouTube Shorts tiếng Việt cực kỳ tò mò, dưới 70 ký tự, có kèm #shorts.
+- "description": Mô tả ngắn 2 dòng tiếng Việt kèm 4 hashtag (#shorts #hoathinh #xuhuong #viral).
 - "tags": Danh sách 6 từ khóa tiếng Việt.
-- "narration": Lời bình luận lồng tiếng Việt tự nhiên, kịch tính, dài khoảng 35-55 từ (đọc hết trong 15-25 giây), không dùng emoji hay ký tự đặc biệt.
+- "narration": CHỈ 1-2 câu dẫn mở đầu thật thu hút, gây tò mò để giữ chân người xem (dài khoảng 15-22 từ, đọc hết trong 5-7 giây đầu tiên rồi nhường lại tiếng gốc của phim). Không dùng emoji hay ký tự đặc biệt.
 """
             for model_name in GEMINI_MODELS:
-                print(f"-> Thử model Gemini: {model_name}", flush=True)
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                )
-                raw_text = (response.text or "").strip()
-                if raw_text.startswith("```"):
-                    raw_text = raw_text.strip("`").replace("json", "", 1).strip()
-                data = json.loads(raw_text)
-                if data.get("title") and data.get("narration"):
-                    print(f"-> Thành công với model: {model_name}", flush=True)
-                    return data
+                try:
+                    print(f"-> Thử model Gemini: {model_name}", flush=True)
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                    )
+                    raw_text = (response.text or "").strip()
+                    if raw_text.startswith("```"):
+                        raw_text = raw_text.strip("`").replace("json", "", 1).strip()
+                    data = json.loads(raw_text)
+                    if data.get("title") and data.get("narration"):
+                        print(f"-> Thành công với model: {model_name}", flush=True)
+                        return data
+                except Exception as exc:
+                    print(f"-> Model '{model_name}' lỗi ({exc}), thử model tiếp...", flush=True)
         except Exception as exc:
-            print(f"-> Gemini gặp sự cố ({exc}), dùng kịch bản dự phòng để không bị đứng.", flush=True)
+            print(f"-> Gemini gặp sự cố ({exc}), dùng câu dẫn dự phòng.", flush=True)
 
-    short_topic = source_title[:45].strip() or "Khoảnh khắc cực cháy"
+    short_topic = source_title[:45].strip() or "Đoạn hoạt hình cực cuốn"
     return {
-        "title": f"{short_topic} - Xem ngay kẻo lỡ! #shorts",
-        "description": f"Tổng hợp clip giải trí hấp dẫn: {short_topic}.\n#shorts #viral #giaitri #xuhuong",
-        "tags": ["shorts", "viral", "giaitri", "xuhuong", "clip hay", "thinh hanh"],
-        "narration": "Cảnh quay cực kỳ cuốn hút khiến ai xem cũng phải dán mắt vào màn hình. Theo dõi ngay để không bỏ lỡ những khoảnh khắc đỉnh cao tiếp theo.",
+        "title": f"{short_topic} - Cái kết không ngờ! #shorts",
+        "description": f"Đoạn hoạt hình cực cuốn khiến ai xem cũng phải bật cười: {short_topic}.\n#shorts #hoathinh #xuhuong #viral",
+        "tags": ["shorts", "hoathinh", "xuhuong", "viral", "cartoon", "giaitri"],
+        "narration": "Khoan đã, đừng lướt qua! Xem ngay pha xử lý cực đỉnh trong đoạn hoạt hình này nhé.",
     }
 
+
 async def _make_tts(text: str, out_path: Path) -> None:
-    communicate = edge_tts.Communicate(text, VOICE_NAME, rate="+8%")
+    communicate = edge_tts.Communicate(text, VOICE_NAME, rate="+10%")
     await communicate.save(str(out_path))
 
 
 def create_voiceover(text: str) -> None:
-    print("[3/5] Đang tạo giọng đọc tiếng Việt...")
+    print("[3/5] Đang tạo giọng đọc mở đầu tiếng Việt...", flush=True)
     if VOICE_FILE.exists():
         VOICE_FILE.unlink()
     asyncio.run(_make_tts(text, VOICE_FILE))
-    print(f"-> Đã tạo giọng đọc: {VOICE_FILE}")
+    print(f"-> Đã tạo giọng đọc: {VOICE_FILE}", flush=True)
 
 
 def get_media_duration(file_path: Path) -> float:
@@ -278,20 +282,51 @@ def get_media_duration(file_path: Path) -> float:
     return float(res.stdout.strip())
 
 
+def has_audio_stream(file_path: Path) -> bool:
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-select_streams", "a",
+        "-show_entries", "stream=codec_type",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(file_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return "audio" in (res.stdout or "")
+
+
 def render_final_short() -> None:
-    """Ghép video dọc 9:16 (1080x1920), tự lặp hình khớp giọng đọc, trộn tiếng Việt."""
-    print("[4/5] Đang dựng video Shorts 9:16 bằng FFmpeg...")
+    """
+    Dựng video dọc 9:16 (tối đa 59 giây):
+    - Khúc đầu (trong lúc đọc voice): giảm nhỏ tiếng gốc xuống 15%, phát rõ giọng đọc Việt.
+    - Phần còn lại sau khi đọc xong: tự động trả tiếng gốc video lên 100% đến hết video.
+    """
+    print("[4/5] Đang dựng video hoạt hình 9:16 + trộn âm thanh gốc...", flush=True)
     if FINAL_VIDEO.exists():
         FINAL_VIDEO.unlink()
 
     voice_dur = get_media_duration(VOICE_FILE)
-    target_dur = min(max(voice_dur + 0.8, 10.0), 59.0)
+    raw_dur = get_media_duration(RAW_VIDEO)
+    # Lấy tối đa 59 giây cho chuẩn YouTube Shorts
+    target_dur = min(max(raw_dur, voice_dur + 2.0), 59.0)
+    video_has_audio = has_audio_stream(RAW_VIDEO)
 
-    filter_complex = (
+    v_filter = (
         "[0:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
-        "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1[v];"
-        "[1:a]volume=1.3[a]"
+        "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1[v]"
     )
+
+    if video_has_audio:
+        # Giảm tiếng gốc còn 0.15 khi đang nói hook, nói xong tăng lại 1.0
+        a_filter = (
+            f"[0:a]volume='if(lt(t,{voice_dur:.2f}),0.15,1.0)':eval=frame[orig_a];"
+            "[1:a]volume=1.35[hook_a];"
+            "[orig_a][hook_a]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]"
+        )
+    else:
+        a_filter = "[1:a]volume=1.35,apad[a]"
+
+    filter_complex = f"{v_filter};{a_filter}"
 
     cmd = [
         "ffmpeg", "-y",
@@ -312,7 +347,7 @@ def render_final_short() -> None:
     res = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if res.returncode != 0 or not FINAL_VIDEO.exists():
         raise RuntimeError(f"Lỗi dựng video FFmpeg:\n{res.stderr}")
-    print(f"-> Đã xuất video hoàn chỉnh: {FINAL_VIDEO}")
+    print(f"-> Đã xuất video hoàn chỉnh ({target_dur:.1f}s): {FINAL_VIDEO}", flush=True)
 
 
 def get_youtube_service():
@@ -327,7 +362,7 @@ def get_youtube_service():
         refresh_token = os.getenv("YT_REFRESH_TOKEN") or os.getenv("YOUTUBE_REFRESH_TOKEN")
         if not all([client_id, client_secret, refresh_token]):
             raise RuntimeError(
-                "Thiếu Secret YouTube (YT_CLIENT_ID, YT_CLIENT_SECRET, YOUTUBE_REFRESH_TOKEN)."
+                "Thiếu Secret YouTube (YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN)."
             )
         creds = Credentials(
             token=None,
@@ -345,14 +380,14 @@ def get_youtube_service():
 
 
 def upload_to_youtube(meta: dict) -> str:
-    print("[5/5] Đang đăng video lên YouTube Shorts...")
+    print("[5/5] Đang đăng video lên YouTube Shorts...", flush=True)
     youtube = get_youtube_service()
 
     body = {
         "snippet": {
             "title": meta["title"][:100],
             "description": meta["description"],
-            "tags": meta.get("tags", ["shorts", "viral"]),
+            "tags": meta.get("tags", ["shorts", "hoathinh"]),
             "categoryId": "24",
         },
         "status": {
@@ -373,7 +408,7 @@ def upload_to_youtube(meta: dict) -> str:
     )
     response = request.execute()
     video_id = response["id"]
-    print(f"-> ĐĂNG THÀNH CÔNG! Link: https://youtube.com/shorts/{video_id}")
+    print(f"-> ĐĂNG THÀNH CÔNG! Link: https://youtube.com/shorts/{video_id}", flush=True)
     return video_id
 
 
@@ -384,12 +419,12 @@ def main() -> None:
     render_final_short()
     upload_to_youtube(meta)
     save_posted_id(video["id"])
-    print("HOÀN TẤT TOÀN BỘ QUY TRÌNH!")
+    print("HOÀN TẤT TOÀN BỘ QUY TRÌNH!", flush=True)
 
 
 if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        print(f"[LỖI] {exc}", file=sys.stderr)
+        print(f"[LỖI] {exc}", file=sys.stderr, flush=True)
         sys.exit(1)
