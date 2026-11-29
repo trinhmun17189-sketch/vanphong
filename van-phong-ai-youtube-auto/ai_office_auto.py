@@ -357,7 +357,7 @@ def agent_hunter(history):
         if len(candidates) >= 12:
             break
 
-        if not candidates:
+            if not candidates:
         print(" -> Không tìm được video online.")
         print(" -> Chuyển sang chế độ video dự phòng.")
 
