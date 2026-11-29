@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -12,14 +13,17 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-# ================= CẤU HÌNH NHANH =================
-# Bạn có thể đổi từ khóa tìm Shorts hoặc dán link tab /shorts của 1 kênh cụ thể
-# Ví dụ kênh: "https://www.youtube.com/@PIERCEanimations/shorts"
-# Ví dụ tìm kiếm: "ytsearch10:stickman fight #shorts"
-SOURCE_URL_OR_SEARCH = os.getenv(
-    "SOURCE_URL_OR_SEARCH",
-    "ytsearch10:stickman fight animation #shorts",
-)
+# ================= CẤU HÌNH TỰ ĐỘNG QUÉT SHORTS MỚI NHẤT =================
+# Mỗi lần chạy sẽ trộn ngẫu nhiên và quét các video MỚI ĐĂNG NHẤT trên toàn YouTube
+SEARCH_TOPICS = [
+    "stickman fight animation #shorts",
+    "satisfying moments #shorts",
+    "funny moments viral #shorts",
+    "amazing skills #shorts",
+    "action animation #shorts",
+    "epic gaming moments #shorts",
+]
+
 VOICE_NAME = "vi-VN-NamMinhNeural"  # Giọng nam tiếng Việt
 GEMINI_MODEL = "gemini-2.5-flash"
 
@@ -53,44 +57,51 @@ def save_posted_id(video_id: str) -> None:
 
 
 def fetch_latest_short() -> dict:
-    """Tìm và tải 1 video Shorts mới nhất chưa từng đăng."""
+    """Tự quét video Shorts mới đăng nhất từ danh sách chủ đề ngẫu nhiên."""
     posted_ids = set(load_posted_ids())
-    print(f"[1/5] Đang tìm video Shorts từ: {SOURCE_URL_OR_SEARCH}")
-
-    # Lấy danh sách metadata nhanh
-    cmd_list = [
-        "yt-dlp",
-        "--flat-playlist",
-        "--dump-json",
-        "--playlist-end", "15",
-        "--extractor-args", "youtube:player_client=android,ios",
-        SOURCE_URL_OR_SEARCH,
-    ]
-    res = subprocess.run(cmd_list, capture_output=True, text=True, check=False)
-    if res.returncode != 0:
-        raise RuntimeError(f"Lỗi tìm video yt-dlp:\n{res.stderr}")
+    topics = SEARCH_TOPICS.copy()
+    random.shuffle(topics)
 
     chosen = None
-    for line in res.stdout.splitlines():
-        if not line.strip():
+    for topic in topics:
+        # ytsearchdate15 = lấy 15 video mới đăng nhất theo ngày
+        query = f"ytsearchdate15:{topic}"
+        print(f"[1/5] Đang quét Shorts mới nhất: {topic}")
+
+        cmd_list = [
+            "yt-dlp",
+            "--flat-playlist",
+            "--dump-json",
+            "--extractor-args", "youtube:player_client=android,ios",
+            query,
+        ]
+        res = subprocess.run(cmd_list, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            print(f"-> Bỏ qua chủ đề '{topic}' do lỗi tạm thời.")
             continue
-        item = json.loads(line)
-        vid = item.get("id")
-        duration = item.get("duration") or 0
-        # Bỏ qua video đã đăng hoặc video dài hơn 65 giây
-        if not vid or vid in posted_ids:
-            continue
-        if duration and duration > 65:
-            continue
-        chosen = {
-            "id": vid,
-            "title": item.get("title", "Stickman Action Short"),
-            "url": f"https://www.youtube.com/watch?v={vid}",
-        }
-        break
+
+        for line in res.stdout.splitlines():
+            if not line.strip():
+                continue
+            item = json.loads(line)
+            vid = item.get("id")
+            duration = item.get("duration") or 0
+            if not vid or vid in posted_ids:
+                continue
+            if duration and (duration < 6 or duration > 60):
+                continue
+            chosen = {
+                "id": vid,
+                "title": item.get("title", "Viral Short"),
+                "url": f"https://www.youtube.com/watch?v={vid}",
+            }
+            break
+
+        if chosen:
+            break
 
     if not chosen:
-        raise RuntimeError("Không tìm thấy video Shorts mới nào chưa đăng.")
+        raise RuntimeError("Không tìm thấy video Shorts mới nào phù hợp.")
 
     print(f"-> Đã chọn: {chosen['title']} ({chosen['url']})")
 
@@ -122,14 +133,14 @@ def generate_script_and_metadata(source_title: str) -> dict:
 
     client = genai.Client(api_key=api_key)
     prompt = f"""
-Bạn là biên tập viên YouTube Shorts tiếng Việt chuyên làm video người que / hành động kịch tính.
+Bạn là biên tập viên YouTube Shorts tiếng Việt chuyên làm video giải trí cuốn hút.
 Dựa vào tiêu đề video gốc: "{source_title}"
 
 Hãy trả về ĐÚNG 1 đối tượng JSON (không thêm markdown ```json) gồm các trường:
-- "title": Tiêu đề YouTube Shorts tiếng Việt thật cuốn hút, dưới 70 ký tự, có kèm #shorts.
-- "description": Mô tả ngắn 2-3 dòng tiếng Việt kèm 4 hashtag liên quan (#shorts #stickman #hoathinh #nguoique).
-- "tags": Danh sách 6 từ khóa tiếng Việt không dấu/có dấu.
-- "narration": Lời bình luận lồng tiếng Việt kịch tính, tự nhiên, dài khoảng 35-55 từ (đọc hết trong 15-25 giây), không dùng emoji hay ký tự đặc biệt.
+- "title": Tiêu đề YouTube Shorts tiếng Việt thật tò mò, dưới 70 ký tự, có kèm #shorts.
+- "description": Mô tả ngắn 2-3 dòng tiếng Việt kèm 4 hashtag liên quan (#shorts #viral #giaitri #xuhuong).
+- "tags": Danh sách 6 từ khóa tiếng Việt.
+- "narration": Lời bình luận lồng tiếng Việt tự nhiên, kịch tính, dài khoảng 35-55 từ (đọc hết trong 15-25 giây), không dùng emoji hay ký tự đặc biệt.
 """
     response = client.models.generate_content(
         model=GEMINI_MODEL,
@@ -178,7 +189,6 @@ def render_final_short() -> None:
     voice_dur = get_media_duration(VOICE_FILE)
     target_dur = min(max(voice_dur + 0.8, 10.0), 59.0)
 
-    # Lặp video gốc nếu ngắn hơn giọng đọc, scale & pad thành khung dọc 1080x1920
     filter_complex = (
         "[0:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
         "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1[v];"
@@ -244,8 +254,8 @@ def upload_to_youtube(meta: dict) -> str:
         "snippet": {
             "title": meta["title"][:100],
             "description": meta["description"],
-            "tags": meta.get("tags", ["shorts", "stickman"]),
-            "categoryId": "24",  # Entertainment
+            "tags": meta.get("tags", ["shorts", "viral"]),
+            "categoryId": "24",
         },
         "status": {
             "privacyStatus": os.getenv("YOUTUBE_PRIVACY", "public"),
