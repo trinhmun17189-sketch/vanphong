@@ -13,8 +13,7 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-# ================= CẤU HÌNH TỰ ĐỘNG QUÉT SHORTS MỚI NHẤT =================
-# Mỗi lần chạy sẽ trộn ngẫu nhiên và quét các video MỚI ĐĂNG NHẤT trên toàn YouTube
+# ================= CẤU HÌNH TỰ ĐỘNG QUÉT SHORTS =================
 SEARCH_TOPICS = [
     "stickman fight animation #shorts",
     "satisfying moments #shorts",
@@ -31,9 +30,19 @@ BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = BASE_DIR / "output"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 POSTED_FILE = BASE_DIR / "posted_topics.json"
+COOKIES_FILE = OUTPUT_DIR / "cookies.txt"
 RAW_VIDEO = OUTPUT_DIR / "raw_short.mp4"
 VOICE_FILE = OUTPUT_DIR / "voice.mp3"
 FINAL_VIDEO = OUTPUT_DIR / "final_short.mp4"
+
+
+def get_ytdlp_auth_args() -> list[str]:
+    """Tự động nạp YT_COOKIES từ GitHub Secrets nếu có."""
+    cookies_content = os.getenv("YT_COOKIES", "").strip()
+    if cookies_content:
+        COOKIES_FILE.write_text(cookies_content + "\n", encoding="utf-8")
+        return ["--cookies", str(COOKIES_FILE)]
+    return ["--extractor-args", "youtube:player_client=android,ios"]
 
 
 def load_posted_ids() -> list[str]:
@@ -57,29 +66,32 @@ def save_posted_id(video_id: str) -> None:
 
 
 def fetch_latest_short() -> dict:
-    """Tự quét video Shorts mới đăng nhất từ danh sách chủ đề ngẫu nhiên."""
+    """Tự quét video Shorts từ danh sách chủ đề ngẫu nhiên trên YouTube."""
     posted_ids = set(load_posted_ids())
+    auth_args = get_ytdlp_auth_args()
     topics = SEARCH_TOPICS.copy()
     random.shuffle(topics)
 
     chosen = None
+    last_err = ""
     for topic in topics:
-        # ytsearchdate15 = lấy 15 video mới đăng nhất theo ngày
-        query = f"ytsearchdate15:{topic}"
-        print(f"[1/5] Đang quét Shorts mới nhất: {topic}")
+        query = f"ytsearch15:{topic}"
+        print(f"[1/5] Đang quét Shorts: {topic}")
 
         cmd_list = [
             "yt-dlp",
             "--flat-playlist",
             "--dump-json",
-            "--extractor-args", "youtube:player_client=android,ios",
+            *auth_args,
             query,
         ]
         res = subprocess.run(cmd_list, capture_output=True, text=True, check=False)
         if res.returncode != 0:
-            print(f"-> Bỏ qua chủ đề '{topic}' do lỗi tạm thời.")
+            last_err = (res.stderr or "").strip().splitlines()[-1] if res.stderr else "Không rõ lỗi"
+            print(f"-> Bỏ qua '{topic}': {last_err}")
             continue
 
+        candidates = []
         for line in res.stdout.splitlines():
             if not line.strip():
                 continue
@@ -90,18 +102,18 @@ def fetch_latest_short() -> dict:
                 continue
             if duration and (duration < 6 or duration > 60):
                 continue
-            chosen = {
+            candidates.append({
                 "id": vid,
                 "title": item.get("title", "Viral Short"),
                 "url": f"https://www.youtube.com/watch?v={vid}",
-            }
-            break
+            })
 
-        if chosen:
+        if candidates:
+            chosen = random.choice(candidates[:5])
             break
 
     if not chosen:
-        raise RuntimeError("Không tìm thấy video Shorts mới nào phù hợp.")
+        raise RuntimeError(f"Không tìm thấy video Shorts phù hợp. Lỗi cuối: {last_err}")
 
     print(f"-> Đã chọn: {chosen['title']} ({chosen['url']})")
 
@@ -112,7 +124,7 @@ def fetch_latest_short() -> dict:
         "yt-dlp",
         "-f", "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]/best",
         "--merge-output-format", "mp4",
-        "--extractor-args", "youtube:player_client=android,ios",
+        *auth_args,
         "-o", str(RAW_VIDEO),
         chosen["url"],
     ]
@@ -218,18 +230,18 @@ def render_final_short() -> None:
 
 
 def get_youtube_service():
-    """Hỗ trợ cả 2 kiểu Secret: YOUTUBE_TOKEN_JSON hoặc bộ 3 CLIENT_ID/SECRET/REFRESH_TOKEN."""
+    """Hỗ trợ đầy đủ YT_CLIENT_ID / YOUTUBE_CLIENT_ID và YOUTUBE_TOKEN_JSON."""
     token_json = os.getenv("YOUTUBE_TOKEN_JSON")
     if token_json:
         info = json.loads(token_json)
         creds = Credentials.from_authorized_user_info(info)
     else:
-        client_id = os.getenv("YOUTUBE_CLIENT_ID")
-        client_secret = os.getenv("YOUTUBE_CLIENT_SECRET")
-        refresh_token = os.getenv("YOUTUBE_REFRESH_TOKEN")
+        client_id = os.getenv("YT_CLIENT_ID") or os.getenv("YOUTUBE_CLIENT_ID")
+        client_secret = os.getenv("YT_CLIENT_SECRET") or os.getenv("YOUTUBE_CLIENT_SECRET")
+        refresh_token = os.getenv("YT_REFRESH_TOKEN") or os.getenv("YOUTUBE_REFRESH_TOKEN")
         if not all([client_id, client_secret, refresh_token]):
             raise RuntimeError(
-                "Thiếu Secret YouTube (cần YOUTUBE_TOKEN_JSON hoặc bộ 3 YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET, YOUTUBE_REFRESH_TOKEN)."
+                "Thiếu Secret YouTube (YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN)."
             )
         creds = Credentials(
             token=None,
