@@ -367,11 +367,43 @@ def agent_hunter(history):
 
 # ================= EMPLOYEE 2: DIRECTOR =================
 
+
 def download_video(candidate):
     output = os.path.join(
         OUT_DIR,
         "source_stickman.%(ext)s"
     )
+
+    source = candidate.get("source", "youtube")
+    url = candidate.get("url", "").strip()
+
+    if not url:
+        print(" -> Video không có URL!")
+        return None
+
+    strategies = [
+        (
+            "Best 720p + Node",
+            [
+                "--js-runtimes", "node",
+                "--remote-components", "ejs:github",
+                "-f", "bv*+ba/b",
+                "-S", "res:720"
+            ]
+        ),
+        (
+            "Best available",
+            [
+                "-f", "best"
+            ]
+        ),
+        (
+            "MP4 fallback",
+            [
+                "-f", "best[ext=mp4]/best"
+            ]
+        )
+    ]
 
     for old in glob.glob(
         os.path.join(OUT_DIR, "source_stickman.*")
@@ -381,47 +413,92 @@ def download_video(candidate):
         except OSError:
             pass
 
-    cmd = [
-        "yt-dlp",
-        "--no-warnings",
-        "--no-playlist",
-        "--retries", "3",
-        "--fragment-retries", "3",
-        "-S", "res:720",
-        "-f", "bv*[height<=720]+ba/b[height<=720]/b",
-        *setup_cookies(),
-        "-o", output,
-        candidate["url"]
-    ]
+    for label, extra in strategies:
+        print(f" -> Thử chiến thuật: {label}")
 
-    try:
-        subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=240
-        )
-
-        files = [
-            x for x in glob.glob(
-                os.path.join(OUT_DIR, "source_stickman.*")
-            )
-            if not x.endswith((".part", ".ytdl"))
-            and os.path.getsize(x) > 300_000
+        cmd = [
+            "yt-dlp",
+            "--verbose",
+            "--no-warnings",
+            "--no-playlist",
+            "--retries", "3",
+            "--fragment-retries", "3",
+            "--socket-timeout", "30",
+            *extra,
         ]
 
-        for path in files:
+        if source == "youtube":
+            cmd += [
+                "--js-runtimes", "node",
+                "--remote-components", "ejs:github"
+            ]
+
+            cmd += setup_cookies()
+
+        cmd += [
+            "-o", output,
+            url
+        ]
+
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=300
+            )
+
+            if result.stdout:
+                print(result.stdout[-1500:])
+
+            if result.returncode != 0:
+                print(
+                    " -> YT-DLP ERROR:",
+                    (result.stderr or "")[-3500:]
+                )
+                continue
+
+            files = [
+                f for f in glob.glob(
+                    os.path.join(
+                        OUT_DIR,
+                        "source_stickman.*"
+                    )
+                )
+                if not f.endswith((".part", ".ytdl"))
+                and os.path.getsize(f) > 300_000
+            ]
+
+            for path in files:
+                try:
+                    duration = get_duration(path)
+
+                    if duration > 0:
+                        print(
+                            f" -> TẢI THÀNH CÔNG: {path}"
+                        )
+                        return path
+
+                except Exception as e:
+                    print(" -> File lỗi:", e)
+
+        except subprocess.TimeoutExpired:
+            print(" -> Quá thời gian tải 300 giây.")
+
+        except Exception as e:
+            print(" -> Lỗi:", str(e))
+
+        for old in glob.glob(
+            os.path.join(OUT_DIR, "source_stickman.*")
+        ):
             try:
-                get_duration(path)
-                print(" -> Tải thành công:", path)
-                return path
-            except Exception:
+                os.remove(old)
+            except OSError:
                 pass
 
-    except Exception as e:
-        print(" -> Tải thất bại:", str(e)[:300])
-
+    print(" -> Đã thử hết chiến thuật:", url)
     return None
+
 
 
 def agent_director(candidates):
