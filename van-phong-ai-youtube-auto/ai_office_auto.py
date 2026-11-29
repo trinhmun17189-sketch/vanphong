@@ -22,30 +22,72 @@ HISTORY_FILE = "uploaded_ids.txt"
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
+SCOPES = [
+    "https://www.googleapis.com/auth/youtube.upload",
+    "https://www.googleapis.com/auth/youtube.readonly",
+]
+
 
 def get_youtube_service():
-    """Khởi tạo YouTube API từ token.json hoặc biến môi trường YOUTUBE_TOKEN_JSON."""
-    token_data = None
-    if os.path.exists("token.json"):
-        with open("token.json", "r", encoding="utf-8") as f:
-            token_data = json.load(f)
-    elif os.environ.get("YOUTUBE_TOKEN_JSON"):
-        token_data = json.loads(os.environ["YOUTUBE_TOKEN_JSON"])
-    else:
-        raise RuntimeError("Không tìm thấy token.json hoặc secret YOUTUBE_TOKEN_JSON.")
+    """Tự động nhận diện token.json, JSON secret, hoặc bộ 3 CLIENT_ID / CLIENT_SECRET / REFRESH_TOKEN."""
+    creds = None
 
-    creds = Credentials.from_authorized_user_info(
-        token_data,
-        scopes=[
-            "https://www.googleapis.com/auth/youtube.upload",
-            "https://www.googleapis.com/auth/youtube.readonly",
-        ],
-    )
-    if creds.expired and creds.refresh_token:
+    # 1. Tìm file token.json ở thư mục hiện tại hoặc thư mục cha
+    for path in ["token.json", "../token.json", "youtube_token.json", "../youtube_token.json"]:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                creds = Credentials.from_authorized_user_info(json.load(f), scopes=SCOPES)
+            break
+
+    # 2. Tìm biến môi trường dạng JSON
+    if creds is None:
+        for env_name in ["YOUTUBE_TOKEN_JSON", "YOUTUBE_TOKEN", "TOKEN_JSON", "GOOGLE_TOKEN_JSON", "YT_TOKEN_JSON"]:
+            val = os.environ.get(env_name)
+            if val:
+                creds = Credentials.from_authorized_user_info(json.loads(val), scopes=SCOPES)
+                break
+
+    # 3. Tìm bộ 3 biến môi trường riêng lẻ (CLIENT_ID, CLIENT_SECRET, REFRESH_TOKEN)
+    if creds is None:
+        client_id = (
+            os.environ.get("YOUTUBE_CLIENT_ID")
+            or os.environ.get("YT_CLIENT_ID")
+            or os.environ.get("GOOGLE_CLIENT_ID")
+            or os.environ.get("CLIENT_ID")
+        )
+        client_secret = (
+            os.environ.get("YOUTUBE_CLIENT_SECRET")
+            or os.environ.get("YT_CLIENT_SECRET")
+            or os.environ.get("GOOGLE_CLIENT_SECRET")
+            or os.environ.get("CLIENT_SECRET")
+        )
+        refresh_token = (
+            os.environ.get("YOUTUBE_REFRESH_TOKEN")
+            or os.environ.get("YT_REFRESH_TOKEN")
+            or os.environ.get("GOOGLE_REFRESH_TOKEN")
+            or os.environ.get("REFRESH_TOKEN")
+        )
+        if client_id and client_secret and refresh_token:
+            creds = Credentials(
+                token=None,
+                refresh_token=refresh_token,
+                token_uri="https://oauth2.googleapis.com/token",
+                client_id=client_id,
+                client_secret=client_secret,
+                scopes=SCOPES,
+            )
+
+    if creds is None:
+        related_keys = [
+            k for k in os.environ.keys()
+            if any(w in k.upper() for w in ["YOUTUBE", "YT_", "TOKEN", "GOOGLE", "CLIENT", "REFRESH"])
+        ]
+        raise RuntimeError(
+            f"Chưa tìm thấy thông tin đăng nhập YouTube. Các biến môi trường liên quan đang có: {related_keys}"
+        )
+
+    if not creds.valid and creds.refresh_token:
         creds.refresh(Request())
-        if os.path.exists("token.json"):
-            with open("token.json", "w", encoding="utf-8") as f:
-                f.write(creds.to_json())
 
     return build("youtube", "v3", credentials=creds)
 
@@ -74,7 +116,7 @@ def find_trending_video(youtube):
             type="video",
             order="viewCount",
             publishedAfter=published_after,
-            videoDuration="medium",  # Từ 4 đến 20 phút
+            videoDuration="medium",
             maxResults=20,
         )
         res = req.execute()
@@ -110,7 +152,6 @@ def download_video_5min(url, raw_path):
     """Tải video có 3 lớp dự phòng chống chặn bot và tự giới hạn 5 phút."""
     cookie_args = ["--cookies", "cookies.txt"] if os.path.exists("cookies.txt") else []
 
-    # Lớp 1: yt-dlp tải thẳng đoạn 0-300s bằng client android_vr / ios (né bot check)
     cmd1 = [
         "yt-dlp",
         "--extractor-args", "youtube:player_client=android_vr,ios,tv_embedded",
@@ -125,7 +166,6 @@ def download_video_5min(url, raw_path):
     if subprocess.run(cmd1).returncode == 0 and os.path.exists(raw_path):
         return raw_path
 
-    # Lớp 2: yt-dlp tải định dạng mp4 gốc đơn giản (format 18) rồi cắt sau
     cmd2 = [
         "yt-dlp",
         "--extractor-args", "youtube:player_client=mweb,web_safari",
@@ -138,7 +178,6 @@ def download_video_5min(url, raw_path):
     if subprocess.run(cmd2).returncode == 0 and os.path.exists(raw_path):
         return raw_path
 
-    # Lớp 3: Tải qua Cobalt API (không dùng IP YouTube trực tiếp)
     print(">> [3/3] Thử dự phòng qua Cobalt API...")
     resp = requests.post(
         "https://api.cobalt.tools/",
@@ -240,7 +279,7 @@ def upload_to_youtube(youtube, video_path, meta):
             "title": meta["title"],
             "description": meta["description"],
             "tags": meta["tags"],
-            "categoryId": "24",  # Giải trí
+            "categoryId": "24",
         },
         "status": {
             "privacyStatus": PRIVACY_STATUS,
