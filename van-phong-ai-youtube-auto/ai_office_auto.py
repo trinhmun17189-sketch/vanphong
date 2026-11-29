@@ -16,16 +16,17 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-# ================= CẤU HÌNH HOẠT HÌNH + HOOK ĐẦU VIDEO =================
+# ================= CẤU HÌNH VIDEO 3 PHÚT + XU HƯỚNG 2026 =================
 SEARCH_TOPICS = [
-    "cartoon animation",
-    "3d animation short",
-    "stickman animation",
-    "anime action",
-    "funny cartoon",
-    "retro cartoon",
+    "animation 2026",
+    "cartoon 2026",
+    "3d animation viral",
+    "stickman fight animation",
+    "anime action short",
+    "funny animation viral",
 ]
 
+MAX_VIDEO_SECONDS = 179.0  # Tối đa 3 phút (179s chuẩn Shorts)
 VOICE_NAME = "vi-VN-NamMinhNeural"  # Giọng nam tiếng Việt
 GEMINI_MODELS = [
     "gemini-3.8-flash",
@@ -71,7 +72,7 @@ def _download_file(url: str, dest: Path) -> bool:
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         },
     )
-    with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as f:
+    with urllib.request.urlopen(req, timeout=120) as resp, open(dest, "wb") as f:
         while True:
             chunk = resp.read(65536)
             if not chunk:
@@ -81,7 +82,7 @@ def _download_file(url: str, dest: Path) -> bool:
 
 
 def fetch_from_pexels(topic: str, posted_ids: set[str]) -> dict | None:
-    """Lấy video hoạt hình từ Pexels API nếu có PEXELS_API_KEY."""
+    """Lấy video từ Pexels API nếu có PEXELS_API_KEY."""
     api_key = os.getenv("PEXELS_API_KEY", "").strip()
     if not api_key:
         return None
@@ -118,12 +119,14 @@ def fetch_from_pexels(topic: str, posted_ids: set[str]) -> dict | None:
     return None
 
 
-def fetch_from_archive(topic: str, posted_ids: set[str]) -> dict | None:
-    """Nguồn mở Internet Archive chuyên tìm clip hoạt hình có sẵn âm thanh gốc."""
-    q = urllib.parse.quote(f"({topic}) AND mediatype:movies AND format:MPEG4")
+def _search_archive_docs(query_str: str) -> list[dict]:
+    q = urllib.parse.quote(query_str)
+    # Ưu tiên sắp xếp theo lượt tải (xu hướng) và mới nhất
     api_url = (
         f"https://archive.org/advancedsearch.php?q={q}"
-        "&fl[]=identifier&fl[]=title&rows=20&page=1&output=json"
+        "&fl[]=identifier&fl[]=title"
+        "&sort[]=downloads+desc"
+        "&rows=20&page=1&output=json"
     )
     req = urllib.request.Request(
         api_url,
@@ -131,8 +134,21 @@ def fetch_from_archive(topic: str, posted_ids: set[str]) -> dict | None:
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
         data = json.loads(resp.read().decode("utf-8"))
+    return data.get("response", {}).get("docs", [])
 
-    docs = data.get("response", {}).get("docs", [])
+
+def fetch_from_archive(topic: str, posted_ids: set[str]) -> dict | None:
+    """Tìm clip hoạt hình xu hướng năm 2026 (có âm thanh gốc) trên Internet Archive."""
+    # Bước 1: Ưu tiên tìm video đăng năm 2026
+    docs = _search_archive_docs(
+        f"({topic}) AND mediatype:movies AND format:MPEG4 AND year:2026"
+    )
+    # Bước 2: Nếu chủ đề đó ít video 2026 thì mở rộng sang 2025-2026 / phổ biến nhất
+    if not docs:
+        docs = _search_archive_docs(
+            f"({topic}) AND mediatype:movies AND format:MPEG4"
+        )
+
     random.shuffle(docs)
 
     for doc in docs:
@@ -158,7 +174,8 @@ def fetch_from_archive(topic: str, posted_ids: set[str]) -> dict | None:
         for f_info in meta.get("files", []):
             name = f_info.get("name", "")
             size = int(f_info.get("size") or 0)
-            if name.lower().endswith(".mp4") and 300_000 < size < 40_000_000:
+            # Nâng giới hạn lên 120MB để lấy được video dài 3 phút
+            if name.lower().endswith(".mp4") and 500_000 < size < 120_000_000:
                 mp4_candidates.append(name)
 
         if not mp4_candidates:
@@ -183,13 +200,13 @@ def fetch_from_archive(topic: str, posted_ids: set[str]) -> dict | None:
 
 
 def fetch_latest_short() -> dict:
-    """Tự động tìm và tải 1 clip hoạt hình."""
+    """Tự động tìm và tải 1 clip hoạt hình xu hướng 2026."""
     posted_ids = set(load_posted_ids())
     topics = SEARCH_TOPICS.copy()
     random.shuffle(topics)
 
     for topic in topics:
-        print(f"[1/5] Đang tìm clip hoạt hình chủ đề: {topic}", flush=True)
+        print(f"[1/5] Đang tìm clip xu hướng 2026 chủ đề: {topic}", flush=True)
         try:
             item = fetch_from_archive(topic, posted_ids)
             if item:
@@ -206,12 +223,12 @@ def fetch_latest_short() -> dict:
         except Exception as exc:
             print(f"-> Pexels chưa dùng được ({exc}), thử chủ đề khác...", flush=True)
 
-    raise RuntimeError("Hiện không tải được video hoạt hình từ các nguồn.")
+    raise RuntimeError("Hiện không tải được video từ các nguồn.")
 
 
 def generate_script_and_metadata(source_title: str) -> dict:
     """Dùng Gemini viết câu dẫn mở đầu (hook) thật cuốn chỉ dài 5-8 giây."""
-    print("[2/5] Đang tạo câu dẫn mở đầu & tiêu đề bằng Gemini...", flush=True)
+    print("[2/5] Đang tạo câu dẫn mở đầu & tiêu đề xu hướng 2026...", flush=True)
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if api_key:
         try:
@@ -220,14 +237,14 @@ def generate_script_and_metadata(source_title: str) -> dict:
                 http_options=types.HttpOptions(timeout=20000),
             )
             prompt = f"""
-Bạn là biên tập viên YouTube Shorts hoạt hình tiếng Việt.
-Dựa vào tên clip hoạt hình: "{source_title}"
+Bạn là biên tập viên YouTube Shorts hoạt hình tiếng Việt cực bắt trend năm 2026.
+Dựa vào tên clip gốc: "{source_title}"
 
 Hãy trả về ĐÚNG 1 đối tượng JSON (không thêm markdown ```json) gồm các trường:
-- "title": Tiêu đề YouTube Shorts tiếng Việt cực kỳ tò mò, dưới 70 ký tự, có kèm #shorts.
-- "description": Mô tả ngắn 2 dòng tiếng Việt kèm 4 hashtag (#shorts #hoathinh #xuhuong #viral).
-- "tags": Danh sách 6 từ khóa tiếng Việt.
-- "narration": CHỈ 1-2 câu dẫn mở đầu thật thu hút, gây tò mò để giữ chân người xem (dài khoảng 15-22 từ, đọc hết trong 5-7 giây đầu tiên rồi nhường lại tiếng gốc của phim). Không dùng emoji hay ký tự đặc biệt.
+- "title": Tiêu đề YouTube Shorts tiếng Việt thật tò mò, bắt trend 2026, dưới 70 ký tự, có kèm #shorts.
+- "description": Mô tả ngắn 2 dòng tiếng Việt kèm 4 hashtag (#shorts #xuhuong2026 #hoathinh #viral).
+- "tags": Danh sách 6 từ khóa tiếng Việt xu hướng 2026.
+- "narration": CHỈ 1-2 câu dẫn mở đầu thật thu hút, gây tò mò (dài khoảng 15-22 từ, đọc hết trong 5-7 giây đầu tiên rồi nhường lại tiếng gốc của phim). Không dùng emoji hay ký tự đặc biệt.
 """
             for model_name in GEMINI_MODELS:
                 try:
@@ -248,12 +265,12 @@ Hãy trả về ĐÚNG 1 đối tượng JSON (không thêm markdown ```json) g�
         except Exception as exc:
             print(f"-> Gemini gặp sự cố ({exc}), dùng câu dẫn dự phòng.", flush=True)
 
-    short_topic = source_title[:45].strip() or "Đoạn hoạt hình cực cuốn"
+    short_topic = source_title[:45].strip() or "Đoạn hoạt hình cực hot 2026"
     return {
-        "title": f"{short_topic} - Cái kết không ngờ! #shorts",
-        "description": f"Đoạn hoạt hình cực cuốn khiến ai xem cũng phải bật cười: {short_topic}.\n#shorts #hoathinh #xuhuong #viral",
-        "tags": ["shorts", "hoathinh", "xuhuong", "viral", "cartoon", "giaitri"],
-        "narration": "Khoan đã, đừng lướt qua! Xem ngay pha xử lý cực đỉnh trong đoạn hoạt hình này nhé.",
+        "title": f"{short_topic} - Đang gây bão 2026! #shorts",
+        "description": f"Đoạn hoạt hình đang cực hot năm 2026: {short_topic}.\n#shorts #xuhuong2026 #hoathinh #viral",
+        "tags": ["shorts", "xuhuong2026", "hoathinh", "viral", "trend2026", "giaitri"],
+        "narration": "Khoan đã, đừng lướt qua! Xem ngay đoạn hoạt hình đang cực kỳ gây bão năm 2026 này nhé.",
     }
 
 
@@ -297,18 +314,17 @@ def has_audio_stream(file_path: Path) -> bool:
 
 def render_final_short() -> None:
     """
-    Dựng video dọc 9:16 (tối đa 59 giây):
+    Dựng video dọc 9:16 (tối đa 3 phút - 179 giây):
     - Khúc đầu (trong lúc đọc voice): giảm nhỏ tiếng gốc xuống 15%, phát rõ giọng đọc Việt.
     - Phần còn lại sau khi đọc xong: tự động trả tiếng gốc video lên 100% đến hết video.
     """
-    print("[4/5] Đang dựng video hoạt hình 9:16 + trộn âm thanh gốc...", flush=True)
+    print("[4/5] Đang dựng video 9:16 (tối đa 3 phút) + trộn âm thanh gốc...", flush=True)
     if FINAL_VIDEO.exists():
         FINAL_VIDEO.unlink()
 
     voice_dur = get_media_duration(VOICE_FILE)
     raw_dur = get_media_duration(RAW_VIDEO)
-    # Lấy tối đa 59 giây cho chuẩn YouTube Shorts
-    target_dur = min(max(raw_dur, voice_dur + 2.0), 59.0)
+    target_dur = min(max(raw_dur, voice_dur + 2.0), MAX_VIDEO_SECONDS)
     video_has_audio = has_audio_stream(RAW_VIDEO)
 
     v_filter = (
@@ -317,7 +333,6 @@ def render_final_short() -> None:
     )
 
     if video_has_audio:
-        # Giảm tiếng gốc còn 0.15 khi đang nói hook, nói xong tăng lại 1.0
         a_filter = (
             f"[0:a]volume='if(lt(t,{voice_dur:.2f}),0.15,1.0)':eval=frame[orig_a];"
             "[1:a]volume=1.35[hook_a];"
@@ -387,7 +402,7 @@ def upload_to_youtube(meta: dict) -> str:
         "snippet": {
             "title": meta["title"][:100],
             "description": meta["description"],
-            "tags": meta.get("tags", ["shorts", "hoathinh"]),
+            "tags": meta.get("tags", ["shorts", "xuhuong2026"]),
             "categoryId": "24",
         },
         "status": {
