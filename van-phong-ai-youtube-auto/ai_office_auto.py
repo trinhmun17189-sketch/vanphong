@@ -1,5 +1,4 @@
 import os
-import sys
 import json
 import subprocess
 import asyncio
@@ -26,14 +25,6 @@ FALLBACK_CHANNELS = [
 # ====================================================
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-
-def setup_cookies():
-    """Luôn ghi đè cookies.txt từ secret YT_COOKIES nếu có (tránh dùng nhầm file cũ hết hạn)."""
-    yt_cookies = os.environ.get("YT_COOKIES", "").strip()
-    if yt_cookies:
-        with open("cookies.txt", "w", encoding="utf-8") as f:
-            f.write(yt_cookies)
 
 
 def get_youtube_service():
@@ -79,7 +70,6 @@ def save_uploaded_id(video_id):
 
 
 def get_candidate_videos():
-    """Trả về danh sách nhiều video ứng viên để nếu 1 video bị chặn IP thì tự thử video kế tiếp."""
     uploaded = load_uploaded_ids()
     candidates = []
     seen = set()
@@ -123,126 +113,39 @@ def get_candidate_videos():
     return candidates
 
 
-def download_via_piped_or_invidious(video_id, raw_path):
-    """Lấy luồng MP4 trực tiếp qua các server Piped/Invidious không cần cookies."""
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-    piped_instances = [
-        "https://pipedapi.kavin.rocks",
-        "https://pipedapi.adminforge.de",
-        "https://api.piped.private.coffee",
-        "https://pipedapi.drgns.space",
-    ]
-    for base in piped_instances:
-        try:
-            r = requests.get(f"{base}/streams/{video_id}", headers=headers, timeout=15)
-            if r.status_code != 200:
-                continue
-            data = r.json()
-            # Ưu tiên videoStreams có sẵn tiếng (videoOnly == False)
-            streams = [
-                s for s in data.get("videoStreams", [])
-                if not s.get("videoOnly", True) and s.get("url") and "mp4" in s.get("mimeType", "")
-            ]
-            if streams:
-                stream_url = streams[0]["url"]
-                with requests.get(stream_url, headers=headers, stream=True, timeout=90) as resp:
-                    if resp.status_code == 200:
-                        with open(raw_path, "wb") as f:
-                            for chunk in resp.iter_content(chunk_size=1024 * 1024):
-                                if chunk:
-                                    f.write(chunk)
-                        if os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
-                            return True
-        except Exception:
-            continue
-
-    invidious_instances = [
-        "https://inv.nadeko.net",
-        "https://invidious.nerdvpn.de",
-        "https://yewtu.be",
-    ]
-    for base in invidious_instances:
-        try:
-            r = requests.get(f"{base}/api/v1/videos/{video_id}", headers=headers, timeout=15)
-            if r.status_code != 200:
-                continue
-            formats = r.json().get("formatStreams", [])
-            mp4s = [f for f in formats if "mp4" in f.get("type", "") and f.get("url")]
-            if mp4s:
-                with requests.get(mp4s[0]["url"], headers=headers, stream=True, timeout=90) as resp:
-                    if resp.status_code == 200:
-                        with open(raw_path, "wb") as f:
-                            for chunk in resp.iter_content(chunk_size=1024 * 1024):
-                                if chunk:
-                                    f.write(chunk)
-                        if os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
-                            return True
-        except Exception:
-            continue
-    return False
-
-
 def download_video_5min(video, raw_path):
-    """Tải video bằng 4 phương pháp liên hoàn (có cookies, không cookies, Piped/Invidious)."""
     url = video["url"]
-    vid = video["id"]
     if os.path.exists(raw_path):
         os.remove(raw_path)
 
-    # Lớp 1: yt-dlp kèm cookies.txt (nếu có)
-    if os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 50:
-        print(">> [1/4] Thử tải bằng yt-dlp + cookies.txt...")
-        cmd1 = [
+    proxy = os.environ.get("YT_PROXY", "").strip()
+    proxy_args = ["--proxy", proxy] if proxy else []
+
+    # Ưu tiên tải qua Proxy sạch (không bị chặn bot)
+    if proxy:
+        print(">> Đang tải video qua YT_PROXY...")
+        cmd_proxy = [
             "yt-dlp",
-            "--cookies", "cookies.txt",
-            "--extractor-args", "youtube:player_client=web,mweb",
+            *proxy_args,
+            "--extractor-args", "youtube:player_client=android_vr,ios,web",
             "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
             "-o", raw_path,
             url,
         ]
-        if subprocess.run(cmd1).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
+        if subprocess.run(cmd_proxy).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
             return True
 
-    # Lớp 2: yt-dlp không dùng cookies (tránh lỗi cookies hết hạn) với client tv / android_vr
-    print(">> [2/4] Thử tải bằng yt-dlp (tv/android_vr không cookies)...")
-    cmd2 = [
+    # Dự phòng tải trực tiếp bằng client tv / android_vr
+    print(">> Thử tải trực tiếp bằng yt-dlp (tv/android_vr)...")
+    cmd_direct = [
         "yt-dlp",
         "--extractor-args", "youtube:player_client=tv,android_vr",
         "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
         "-o", raw_path,
         url,
     ]
-    if subprocess.run(cmd2).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
+    if subprocess.run(cmd_direct).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
         return True
-
-    # Lớp 3: Tải qua Piped / Invidious API (không đụng trực tiếp YouTube)
-    print(">> [3/4] Thử tải qua Piped / Invidious...")
-    if download_via_piped_or_invidious(vid, raw_path):
-        return True
-
-    # Lớp 4: Thử các Cobalt instance cộng đồng mở
-    print(">> [4/4] Thử tải qua Cobalt mirror...")
-    for cobalt_url in ["https://cobalt-api.meowing.de/", "https://capi.3kh0.net/"]:
-        try:
-            resp = requests.post(
-                cobalt_url,
-                headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "Mozilla/5.0"},
-                json={"url": url, "videoQuality": "720"},
-                timeout=20,
-            )
-            if resp.status_code == 200:
-                dl_url = resp.json().get("url")
-                if dl_url:
-                    with requests.get(dl_url, stream=True, timeout=90) as r:
-                        if r.status_code == 200:
-                            with open(raw_path, "wb") as f:
-                                for chunk in r.iter_content(chunk_size=1024 * 1024):
-                                    if chunk:
-                                        f.write(chunk)
-                            if os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
-                                return True
-        except Exception:
-            continue
 
     return False
 
@@ -339,7 +242,6 @@ def upload_to_youtube(youtube, video_path, meta):
 
 
 def main():
-    setup_cookies()
     youtube = get_youtube_service()
 
     print("1. Đang quét danh sách video xu hướng trên YouTube...")
@@ -355,10 +257,10 @@ def main():
         if download_video_5min(video, raw_path):
             selected_video = video
             break
-        print("-> Video này bị chặn tải trên server, tự chuyển sang video tiếp theo...")
+        print("-> Video này bị chặn tải, tự chuyển sang video tiếp theo...")
 
     if not selected_video:
-        raise RuntimeError("Cả 6 video ứng viên đều bị chặn tải. Bạn cần cập nhật lại secret YT_COOKIES mới từ trình duyệt.")
+        raise RuntimeError("Không tải được video nào. Hãy kiểm tra lại secret YT_PROXY.")
 
     print("3. Đang tạo tiêu đề & lời dẫn AI...")
     meta = generate_metadata_with_gemini(selected_video["title"])
