@@ -1,5 +1,6 @@
 import os
 import re
+import glob
 import json
 import time
 import random
@@ -135,13 +136,9 @@ def save_history(history: list[str]):
 
 def get_media_duration(path: str) -> float:
     cmd = [
-            "yt-dlp",
-            "-f", "bv*[height<=720]/b[height<=720]/bv*/b",
-            "--no-warnings",
-            *cookie_args,
-            "-o", raw_video,
-            cand["url"],
-        ]
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", path,
+    ]
     return float(subprocess.check_output(cmd).decode().strip())
 
 
@@ -205,35 +202,43 @@ def agent_director(candidates: list[dict]) -> tuple[dict, str, list[str]]:
     cookie_args = setup_cookies()
     random.shuffle(candidates)
 
-    raw_video = os.path.join(OUT_DIR, "source_stickman.mp4")
+    out_template = os.path.join(OUT_DIR, "source_stickman.%(ext)s")
+    raw_video = None
     chosen = None
 
     for cand in candidates:
-        if os.path.exists(raw_video):
-            os.remove(raw_video)
+        for old_f in glob.glob(os.path.join(OUT_DIR, "source_stickman.*")):
+            os.remove(old_f)
+
         cmd = [
             "yt-dlp",
-            "-f", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
-            "--merge-output-format", "mp4",
+            "--js-runtimes", "node",
+            "--remote-components", "ejs:github",
+            "--extractor-args", "youtube:player_client=tv,web",
+            "-f", "bestvideo[height<=720]/best[height<=720]/best",
             "--no-warnings",
-            "--extractor-args", "youtube:player_client=android,web",
             *cookie_args,
-            "-o", raw_video,
+            "-o", out_template,
             cand["url"],
         ]
         print(f" -> Thử tải: {cand['title']} ({cand['duration']}s)")
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        if res.returncode == 0 and os.path.exists(raw_video) and os.path.getsize(raw_video) > 500_000:
+        downloaded = [
+            f for f in glob.glob(os.path.join(OUT_DIR, "source_stickman.*"))
+            if not f.endswith(".part") and os.path.getsize(f) > 500_000
+        ]
+        if res.returncode == 0 and downloaded:
+            raw_video = downloaded[0]
             chosen = cand
             break
         else:
             err_tail = (res.stderr or "").strip().splitlines()[-2:]
             print(f" -> Không tải được video này: {' | '.join(err_tail)}")
 
-    if not chosen:
+    if not chosen or not raw_video:
         raise RuntimeError(
-            "Tải video nguồn thất bại (khả năng cao YouTube chặn IP GitHub Actions). "
-            "Hãy thêm Secret YT_COOKIES vào GitHub Repo!"
+            "Tải video nguồn thất bại (khả năng cao YouTube chặn IP GitHub Actions hoặc Cookies hết hạn). "
+            "Hãy kiểm tra lại Secret YT_COOKIES!"
         )
 
     # Trích xuất 10 khung hình rải đều video để Gemini "xem" diễn biến thật
