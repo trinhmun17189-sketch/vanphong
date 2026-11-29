@@ -1,7 +1,6 @@
 import asyncio
 import json
 import os
-import random
 import subprocess
 import sys
 import time
@@ -17,30 +16,23 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-# ================= CẤU HÌNH STICKMAN ACTION 3 PHÚT (KIỂU ALAN BECKER) =================
-SEARCH_QUERIES = [
-    "stickman fight animation",
-    "animator vs animation",
-    "hyuns dojo stickman fight",
-    "epic stickman battle animation",
-    "stickman action animation",
-]
-
+# ================= CẤU HÌNH LẤY VIDEO TỪ THƯ MỤC INPUT/ =================
 MAX_VIDEO_SECONDS = 175.0  # Tối đa ~3 phút chuẩn YouTube Shorts
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm"}
 VOICE_NAME = "vi-VN-NamMinhNeural"  # Giọng nam tiếng Việt
 GEMINI_MODELS = [
     "gemini-3.1-flash-lite",
-    "gemini-3.8-flash",
     "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
 ]
 
 BASE_DIR = Path(__file__).resolve().parent
+INPUT_DIR = BASE_DIR / "input"
 OUTPUT_DIR = BASE_DIR / "output"
+INPUT_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
 POSTED_FILE = BASE_DIR / "posted_topics.json"
-COOKIES_FILE = OUTPUT_DIR / "cookies.txt"
-RAW_VIDEO = OUTPUT_DIR / "raw_short.mp4"
 VOICE_FILE = OUTPUT_DIR / "voice.mp3"
 FINAL_VIDEO = OUTPUT_DIR / "final_short.mp4"
 
@@ -65,99 +57,41 @@ def save_posted_id(video_id: str) -> None:
     )
 
 
-def prepare_cookies() -> Path | None:
-    """Tạo file cookies.txt từ GitHub Secret YT_COOKIES nếu có."""
-    raw_cookies = os.getenv("YT_COOKIES", "").strip()
-    if not raw_cookies:
-        return None
-    COOKIES_FILE.write_text(raw_cookies, encoding="utf-8")
-    return COOKIES_FILE
-
-
-def fetch_stickman_from_youtube() -> dict:
-    """Tìm video hoạt hình Stickman trên YouTube và chỉ cắt tải 1 đoạn tối đa 3 phút."""
+def pick_video_from_input() -> dict:
+    """Quét thư mục input/ và chọn 1 video chưa từng đăng."""
+    print(f"[1/5] Đang quét video trong thư mục: {INPUT_DIR}", flush=True)
     posted_ids = set(load_posted_ids())
-    cookies_path = prepare_cookies()
-    queries = SEARCH_QUERIES.copy()
-    random.shuffle(queries)
 
-    base_args = ["yt-dlp", "--no-warnings"]
-    if cookies_path:
-        base_args.extend(["--cookies", str(cookies_path)])
-    else:
-        print("-> Cảnh báo: Chưa có Secret YT_COOKIES, YouTube có thể chặn bot.", flush=True)
+    video_files = sorted(
+        p for p in INPUT_DIR.iterdir()
+        if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
+    )
 
-    for query in queries:
-        print(f"[1/5] Đang tìm video Stickman trên YouTube: {query}", flush=True)
-        search_cmd = base_args + [
-            "--flat-playlist",
-            "--dump-json",
-            f"ytsearch15:{query}",
-        ]
-        res = subprocess.run(search_cmd, capture_output=True, text=True, check=False)
-        if res.returncode != 0 or not res.stdout.strip():
-            print(f"-> Tìm kiếm tạm lỗi, thử từ khóa khác...", flush=True)
+    if not video_files:
+        raise RuntimeError(
+            "Thư mục input/ đang trống! Hãy tải lên ít nhất 1 file video (.mp4) vào van-phong-ai-youtube-auto/input/ rồi chạy lại."
+        )
+
+    for vpath in video_files:
+        vid = f"input_{vpath.name}"
+        if vid in posted_ids:
             continue
-
-        candidates = []
-        for line in res.stdout.strip().splitlines():
-            try:
-                info = json.loads(line)
-            except Exception:
-                continue
-            vid = info.get("id")
-            dur = info.get("duration") or 0
-            if not vid or f"yt_{vid}" in posted_ids:
-                continue
-            # Bỏ qua video quá ngắn dưới 45s hoặc livestream (dur == 0)
-            if dur and dur < 45:
-                continue
-            candidates.append(info)
-
-        random.shuffle(candidates)
-
-        for item in candidates[:5]:
-            vid = item["id"]
-            title = item.get("title") or f"Stickman Fight #{vid}"
-            dur = float(item.get("duration") or 180)
-            url = f"https://www.youtube.com/watch?v={vid}"
-
-            # Nếu video dài hơn 4 phút thì bỏ qua 25s intro để vào thẳng khúc đánh nhau
-            start_sec = 25 if dur > 240 else 0
-            end_sec = min(start_sec + int(MAX_VIDEO_SECONDS), int(dur)) if dur > 0 else int(MAX_VIDEO_SECONDS)
-            section = f"*{start_sec}-{end_sec}"
-
-            if RAW_VIDEO.exists():
-                RAW_VIDEO.unlink()
-
-            print(f"-> Đang cắt tải đoạn {start_sec}s-{end_sec}s: {title}", flush=True)
-            dl_cmd = base_args + [
-                "--download-sections", section,
-                "--force-keyframes-at-cuts",
-                "-f", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
-                "--merge-output-format", "mp4",
-                "-o", str(RAW_VIDEO),
-                url,
-            ]
-            dl_res = subprocess.run(dl_cmd, capture_output=True, text=True, check=False)
-            if dl_res.returncode == 0 and RAW_VIDEO.exists() and RAW_VIDEO.stat().st_size > 200_000:
-                print(f"-> Tải thành công ({RAW_VIDEO.stat().st_size / 1_048_576:.1f} MB): {title}", flush=True)
-                return {
-                    "id": f"yt_{vid}",
-                    "title": title,
-                    "url": url,
-                }
-            else:
-                err_msg = (dl_res.stderr or "").strip().splitlines()[-1:] or ["Lỗi không rõ"]
-                print(f"-> Không tải được clip này ({err_msg[0]}), thử clip khác...", flush=True)
+        clean_title = vpath.stem.replace("_", " ").replace("-", " ").strip()
+        size_mb = vpath.stat().st_size / 1_048_576
+        print(f"-> Đã chọn video: {vpath.name} ({size_mb:.1f} MB)", flush=True)
+        return {
+            "id": vid,
+            "path": vpath,
+            "title": clean_title or "Stickman Action",
+        }
 
     raise RuntimeError(
-        "Không tải được video Stickman từ YouTube. Hãy kiểm tra lại Secret YT_COOKIES còn hạn không."
+        "Tất cả video trong thư mục input/ đều đã được đăng trước đó. Hãy up thêm video mới vào input/ nhé!"
     )
 
 
 def generate_hook_and_metadata(source_title: str) -> dict:
-    """Dùng Gemini viết câu dẫn mở đầu (hook) thật cuốn chỉ dài 5-8 giây."""
+    """Dùng Gemini viết câu dẫn mở đầu (hook) thật cuốn chỉ dài 5-7 giây."""
     print("[2/5] Đang tạo câu dẫn mở đầu & tiêu đề bằng Gemini...", flush=True)
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if api_key:
@@ -267,22 +201,21 @@ def has_audio_stream(file_path: Path) -> bool:
     return "audio" in (res.stdout or "")
 
 
-def render_final_short() -> None:
+def render_final_short(raw_video: Path) -> None:
     """
-    Dựng video dọc 9:16 nền mờ đẹp mắt (tối đa 3 phút):
-    - 5-8 giây đầu: giọng đọc Việt nổi bật, tiếng đánh nhau gốc hạ xuống 15%.
-    - Phần còn lại: tiếng đánh nhau gốc bật lại 100% đến hết video.
+    Dựng video dọc 9:16 nền mờ đẹp mắt (tối đa 3 phút - 175 giây):
+    - 5-7 giây đầu: giọng đọc Việt nổi bật, tiếng gốc hạ xuống 15%.
+    - Phần còn lại: tiếng gốc bật lại 100% đến hết video.
     """
     print("[4/5] Đang dựng video 9:16 nền mờ + trộn âm thanh gốc...", flush=True)
     if FINAL_VIDEO.exists():
         FINAL_VIDEO.unlink()
 
     voice_dur = get_media_duration(VOICE_FILE)
-    raw_dur = get_media_duration(RAW_VIDEO)
+    raw_dur = get_media_duration(raw_video)
     target_dur = min(raw_dur, MAX_VIDEO_SECONDS)
-    video_has_audio = has_audio_stream(RAW_VIDEO)
+    video_has_audio = has_audio_stream(raw_video)
 
-    # Tạo nền mờ 9:16 + đặt video 16:9 sắc nét ở giữa
     v_filter = (
         "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
         "crop=1080:1920,boxblur=20:5[bg];"
@@ -303,7 +236,7 @@ def render_final_short() -> None:
 
     cmd = [
         "ffmpeg", "-y",
-        "-i", str(RAW_VIDEO),
+        "-i", str(raw_video),
         "-i", str(VOICE_FILE),
         "-filter_complex", filter_complex,
         "-map", "[v]",
@@ -385,10 +318,10 @@ def upload_to_youtube(meta: dict) -> str:
 
 
 def main() -> None:
-    video = fetch_stickman_from_youtube()
+    video = pick_video_from_input()
     meta = generate_hook_and_metadata(video["title"])
     create_voiceover(meta["narration"])
-    render_final_short()
+    render_final_short(video["path"])
     upload_to_youtube(meta)
     save_posted_id(video["id"])
     print("HOÀN TẤT TOÀN BỘ QUY TRÌNH!", flush=True)
