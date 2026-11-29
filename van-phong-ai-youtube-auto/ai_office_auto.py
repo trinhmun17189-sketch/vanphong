@@ -618,10 +618,10 @@ def agent_publisher(video_path: str, script: dict):
     creds = Credentials(
         token=None,
         refresh_token=YT_REFRESH_TOKEN,
-        token_uri="https://oauth2.googleapis.com/token](https://oauth2.googleapis.com/token",
+        token_uri="https://oauth2.googleapis.com/token",
         client_id=YT_CLIENT_ID,
         client_secret=YT_CLIENT_SECRET,
-        scopes=["https://www.googleapis.com/auth/youtube.upload](https://www.googleapis.com/auth/youtube.upload"],
+        scopes=["https://www.googleapis.com/auth/youtube.upload"],
     )
 
     youtube = build("youtube", "v3", credentials=creds)
