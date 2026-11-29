@@ -4,6 +4,8 @@ import os
 import random
 import subprocess
 import sys
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import edge_tts
@@ -13,14 +15,14 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-# ================= CẤU HÌNH TỰ ĐỘNG QUÉT SHORTS =================
+# ================= CẤU HÌNH TỰ ĐỘNG LẤY VIDEO & ĐĂNG SHORTS =================
 SEARCH_TOPICS = [
-    "stickman fight animation #shorts",
-    "satisfying moments #shorts",
-    "funny moments viral #shorts",
-    "amazing skills #shorts",
-    "action animation #shorts",
-    "epic gaming moments #shorts",
+    "action fight",
+    "parkour tricks",
+    "satisfying motion",
+    "gaming neon",
+    "street workout",
+    "futuristic technology",
 ]
 
 VOICE_NAME = "vi-VN-NamMinhNeural"  # Giọng nam tiếng Việt
@@ -30,36 +32,9 @@ BASE_DIR = Path(__file__).resolve().parent
 OUTPUT_DIR = BASE_DIR / "output"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 POSTED_FILE = BASE_DIR / "posted_topics.json"
-COOKIES_FILE = OUTPUT_DIR / "cookies.txt"
 RAW_VIDEO = OUTPUT_DIR / "raw_short.mp4"
 VOICE_FILE = OUTPUT_DIR / "voice.mp3"
 FINAL_VIDEO = OUTPUT_DIR / "final_short.mp4"
-
-
-def prepare_cookies_file() -> Path | None:
-    """Chuẩn hóa nội dung YT_COOKIES thành file Netscape hợp lệ nếu có."""
-    raw = os.getenv("YT_COOKIES", "").strip()
-    if not raw:
-        return None
-
-    lines = [line.strip("\r") for line in raw.splitlines() if line.strip()]
-    if not lines:
-        return None
-
-    # Nếu người dùng dán thiếu header Netscape thì bổ sung để yt-dlp đọc chuẩn
-    if not lines[0].startswith("# Netscape HTTP Cookie File"):
-        lines.insert(0, "# Netscape HTTP Cookie File")
-
-    COOKIES_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return COOKIES_FILE
-
-
-def get_ytdlp_auth_args(use_cookies: bool = True) -> list[str]:
-    """Lấy tham số xác thực cho yt-dlp (ưu tiên cookies hợp lệ, fallback android,ios)."""
-    cookie_path = prepare_cookies_file() if use_cookies else None
-    if cookie_path and cookie_path.exists():
-        return ["--cookies", str(cookie_path)]
-    return ["--extractor-args", "youtube:player_client=android,ios"]
 
 
 def load_posted_ids() -> list[str]:
@@ -82,118 +57,152 @@ def save_posted_id(video_id: str) -> None:
     )
 
 
-def _run_ytdlp_search(query: str) -> tuple[list[dict], str]:
-    """Quét danh sách video theo từ khóa; nếu cookies lỗi thì thử lại bằng android,ios."""
-    last_err = ""
-    for use_cookies in (True, False):
-        auth_args = get_ytdlp_auth_args(use_cookies=use_cookies)
-        if not use_cookies and not os.getenv("YT_COOKIES", "").strip():
-            break
+def _download_file(url: str, dest: Path) -> bool:
+    if dest.exists():
+        dest.unlink()
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as f:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            f.write(chunk)
+    return dest.exists() and dest.stat().st_size > 100_000
 
-        cmd_list = [
-            "yt-dlp",
-            "--flat-playlist",
-            "--dump-json",
-            "--no-warnings",
-            *auth_args,
-            query,
+
+def fetch_from_pexels(topic: str, posted_ids: set[str]) -> dict | None:
+    """Lấy video clip từ Pexels API nếu có cấu hình PEXELS_API_KEY."""
+    api_key = os.getenv("PEXELS_API_KEY", "").strip()
+    if not api_key:
+        return None
+
+    q = urllib.parse.quote(topic)
+    url = f"https://api.pexels.com/videos/search?query={q}&per_page=15&orientation=portrait"
+    req = urllib.request.Request(url, headers={"Authorization": api_key})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+
+    videos = payload.get("videos", [])
+    random.shuffle(videos)
+
+    for v in videos:
+        vid = f"pexels_{v.get('id')}"
+        if vid in posted_ids:
+            continue
+        files = v.get("video_files", [])
+        mp4_files = [
+            f for f in files
+            if f.get("file_type") == "video/mp4" and f.get("link")
         ]
-        res = subprocess.run(cmd_list, capture_output=True, text=True, check=False)
-        if res.returncode == 0 and res.stdout.strip():
-            items = []
-            for line in res.stdout.splitlines():
-                if line.strip():
-                    items.append(json.loads(line))
-            return items, ""
+        # Ưu tiên độ phân giải vừa phải để tải nhanh trên GitHub
+        mp4_files.sort(key=lambda x: abs((x.get("height") or 1280) - 1280))
+        if not mp4_files:
+            continue
 
-        err_lines = [l.strip() for l in (res.stderr or "").splitlines() if l.strip()]
-        last_err = err_lines[-1] if err_lines else "Không rõ lỗi quét"
-        if use_cookies:
-            print("-> Cookies không quét được danh sách, thử chế độ dự phòng...")
+        chosen_url = mp4_files[0]["link"]
+        if _download_file(chosen_url, RAW_VIDEO):
+            return {
+                "id": vid,
+                "title": f"{topic.title()} Clip #{v.get('id')}",
+                "url": v.get("url", chosen_url),
+            }
+    return None
 
-    return [], last_err
 
+def fetch_from_archive(topic: str, posted_ids: set[str]) -> dict | None:
+    """Nguồn dự phòng miễn phí không cần API key và không bị chặn bot (Internet Archive)."""
+    q = urllib.parse.quote(f"({topic}) AND mediatype:movies AND format:MPEG4")
+    api_url = (
+        f"https://archive.org/advancedsearch.php?q={q}"
+        "&fl[]=identifier&fl[]=title&rows=15&page=1&output=json"
+    )
+    req = urllib.request.Request(
+        api_url,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; AI-Shorts-Bot/1.0)"},
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
 
-def _download_video_with_fallback(url: str) -> tuple[bool, str]:
-    """Tải video bằng nhiều phương án client để tránh lỗi xác thực bot."""
-    if RAW_VIDEO.exists():
-        RAW_VIDEO.unlink()
+    docs = data.get("response", {}).get("docs", [])
+    random.shuffle(docs)
 
-    attempts: list[list[str]] = []
-    if prepare_cookies_file():
-        attempts.append(["--cookies", str(COOKIES_FILE)])
-    attempts.extend([
-        ["--extractor-args", "youtube:player_client=android,ios"],
-        ["--extractor-args", "youtube:player_client=mweb"],
-        ["--extractor-args", "youtube:player_client=tv_embedded"],
-    ])
+    for doc in docs:
+        ident = doc.get("identifier")
+        if not ident:
+            continue
+        vid = f"ia_{ident}"
+        if vid in posted_ids:
+            continue
 
-    last_stderr = ""
-    for idx, extra_args in enumerate(attempts, start=1):
-        cmd_dl = [
-            "yt-dlp",
-            "-f", "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]/best",
-            "--merge-output-format", "mp4",
-            "--no-warnings",
-            *extra_args,
-            "-o", str(RAW_VIDEO),
-            url,
-        ]
-        dl = subprocess.run(cmd_dl, capture_output=True, text=True, check=False)
-        if dl.returncode == 0 and RAW_VIDEO.exists() and RAW_VIDEO.stat().st_size > 0:
-            return True, ""
+        meta_url = f"https://archive.org/metadata/{urllib.parse.quote(ident)}"
+        m_req = urllib.request.Request(
+            meta_url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; AI-Shorts-Bot/1.0)"},
+        )
+        try:
+            with urllib.request.urlopen(m_req, timeout=30) as m_resp:
+                meta = json.loads(m_resp.read().decode("utf-8"))
+        except Exception:
+            continue
 
-        if RAW_VIDEO.exists():
-            RAW_VIDEO.unlink()
-        err_lines = [l.strip() for l in (dl.stderr or "").splitlines() if l.strip()]
-        last_stderr = "\n".join(err_lines[-6:]) if err_lines else "Lỗi không xác định"
-        print(f"-> Lần tải {idx}/{len(attempts)} chưa thành công, thử phương án khác...")
+        mp4_candidates = []
+        for f_info in meta.get("files", []):
+            name = f_info.get("name", "")
+            size = int(f_info.get("size") or 0)
+            if name.lower().endswith(".mp4") and 200_000 < size < 35_000_000:
+                mp4_candidates.append(name)
 
-    return False, last_stderr
+        if not mp4_candidates:
+            continue
+
+        chosen_file = random.choice(mp4_candidates)
+        dl_url = f"https://archive.org/download/{urllib.parse.quote(ident)}/{urllib.parse.quote(chosen_file)}"
+        try:
+            if _download_file(dl_url, RAW_VIDEO):
+                title = doc.get("title") or ident
+                if isinstance(title, list):
+                    title = title[0]
+                return {
+                    "id": vid,
+                    "title": str(title),
+                    "url": dl_url,
+                }
+        except Exception:
+            continue
+
+    return None
 
 
 def fetch_latest_short() -> dict:
-    """Tự quét và tải 1 video Shorts phù hợp từ danh sách chủ đề ngẫu nhiên."""
+    """Tự động tìm và tải video nguồn không bị chặn bot."""
     posted_ids = set(load_posted_ids())
     topics = SEARCH_TOPICS.copy()
     random.shuffle(topics)
 
-    last_err = ""
     for topic in topics:
-        query = f"ytsearch15:{topic}"
-        print(f"[1/5] Đang quét Shorts: {topic}")
+        print(f"[1/5] Đang tìm video nguồn chủ đề: {topic}")
+        try:
+            item = fetch_from_pexels(topic, posted_ids)
+            if item:
+                print(f"-> Đã tải từ Pexels: {item['title']}")
+                return item
+        except Exception as exc:
+            print(f"-> Pexels chưa dùng được ({exc}), chuyển sang nguồn mở...")
 
-        items, err = _run_ytdlp_search(query)
-        if err:
-            last_err = err
-            print(f"-> Bỏ qua '{topic}': {last_err}")
-            continue
+        try:
+            item = fetch_from_archive(topic, posted_ids)
+            if item:
+                print(f"-> Đã tải từ nguồn mở: {item['title']}")
+                return item
+        except Exception as exc:
+            print(f"-> Nguồn mở tạm bận ({exc}), thử chủ đề khác...")
 
-        candidates = []
-        for item in items:
-            vid = item.get("id")
-            duration = item.get("duration") or 0
-            if not vid or vid in posted_ids:
-                continue
-            if duration and (duration < 6 or duration > 60):
-                continue
-            candidates.append({
-                "id": vid,
-                "title": item.get("title", "Viral Short"),
-                "url": f"https://www.youtube.com/watch?v={vid}",
-            })
-
-        random.shuffle(candidates)
-        for chosen in candidates[:4]:
-            print(f"-> Thử tải: {chosen['title']} ({chosen['url']})")
-            ok, dl_err = _download_video_with_fallback(chosen["url"])
-            if ok:
-                print(f"-> Đã tải xong: {RAW_VIDEO}")
-                return chosen
-            last_err = dl_err
-            print(f"-> Video này bị chặn tải, chuyển sang video khác...")
-
-    raise RuntimeError(f"Không tải được video Shorts nào. Chi tiết lỗi:\n{last_err}")
+    raise RuntimeError("Hiện không tải được video nguồn từ các kênh dự phòng.")
 
 
 def generate_script_and_metadata(source_title: str) -> dict:
@@ -206,7 +215,7 @@ def generate_script_and_metadata(source_title: str) -> dict:
     client = genai.Client(api_key=api_key)
     prompt = f"""
 Bạn là biên tập viên YouTube Shorts tiếng Việt chuyên làm video giải trí cuốn hút.
-Dựa vào tiêu đề video gốc: "{source_title}"
+Dựa vào chủ đề/tiêu đề video gốc: "{source_title}"
 
 Hãy trả về ĐÚNG 1 đối tượng JSON (không thêm markdown ```json) gồm các trường:
 - "title": Tiêu đề YouTube Shorts tiếng Việt thật tò mò, dưới 70 ký tự, có kèm #shorts.
@@ -253,7 +262,7 @@ def get_media_duration(file_path: Path) -> float:
 
 
 def render_final_short() -> None:
-    """Ghép video dọc 9:16 (1080x1920), lặp hình nếu ngắn hơn giọng đọc, trộn tiếng Việt."""
+    """Ghép video dọc 9:16 (1080x1920), tự lặp hình khớp giọng đọc, trộn tiếng Việt."""
     print("[4/5] Đang dựng video Shorts 9:16 bằng FFmpeg...")
     if FINAL_VIDEO.exists():
         FINAL_VIDEO.unlink()
@@ -301,7 +310,7 @@ def get_youtube_service():
         refresh_token = os.getenv("YT_REFRESH_TOKEN") or os.getenv("YOUTUBE_REFRESH_TOKEN")
         if not all([client_id, client_secret, refresh_token]):
             raise RuntimeError(
-                "Thiếu Secret YouTube (YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN)."
+                "Thiếu Secret YouTube (YT_CLIENT_ID, YT_CLIENT_SECRET, YOUTUBE_REFRESH_TOKEN)."
             )
         creds = Credentials(
             token=None,
