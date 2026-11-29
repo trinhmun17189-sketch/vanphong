@@ -501,6 +501,7 @@ def download_video(candidate):
 
 
 
+
 def agent_director(candidates):
     print("[2/5] Nhân viên Đạo diễn...")
 
@@ -520,6 +521,7 @@ def agent_director(candidates):
     chosen = None
     raw_video = None
 
+    # Ưu tiên Bilibili, sau đó mới thử YouTube
     for candidate in bili + youtube:
         print(
             f" -> Đang tải: {candidate['title']} "
@@ -532,35 +534,90 @@ def agent_director(candidates):
             chosen = candidate
             break
 
+    # Nếu tải online thất bại, tìm video trong input
     if not chosen:
-    print(" -> Không tải được video online.")
-    print(" -> Đang tìm video MP4 dự phòng trong input...")
+        print(" -> Không tải được video online.")
+        print(" -> Đang tìm video dự phòng trong input...")
 
-    local_videos = (
-        glob.glob("input/*.mp4")
-        + glob.glob("input/*.mkv")
-        + glob.glob("input/*.mov")
-    )
+        local_videos = (
+            glob.glob("input/*.mp4")
+            + glob.glob("input/*.mkv")
+            + glob.glob("input/*.mov")
+        )
 
-    for path in local_videos:
+        for path in local_videos:
+            try:
+                duration = get_duration(path)
+
+                if duration > 0:
+                    raw_video = path
+                    chosen = {
+                        "id": os.path.basename(path),
+                        "title": "Video nguồn dự phòng",
+                        "duration": int(duration),
+                        "url": "",
+                        "source": "local"
+                    }
+
+                    print(" -> Đã chọn video:", path)
+                    break
+
+            except Exception as e:
+                print(" -> Bỏ qua video lỗi:", path, e)
+
+    if not chosen:
+        raise RuntimeError(
+            "Không có video hợp lệ. "
+            "Hãy thêm video vào thư mục input."
+        )
+
+    # Đọc thời lượng video
+    duration = get_duration(raw_video)
+    chosen["duration"] = int(duration)
+
+    # Trích xuất 10 khung hình
+    frames = []
+
+    for i in range(10):
+        timestamp = max(
+            0.5,
+            duration * (i + 0.5) / 10
+        )
+
+        frame = os.path.join(
+            OUT_DIR,
+            f"frame_{i:02d}.jpg"
+        )
+
         try:
-            duration = get_duration(path)
+            run_command([
+                "ffmpeg", "-y",
+                "-ss", str(timestamp),
+                "-i", raw_video,
+                "-frames:v", "1",
+                "-vf", "scale=640:-1",
+                "-q:v", "4",
+                frame
+            ], 30)
 
-            if duration > 0:
-                raw_video = path
-                chosen = {
-                    "id": os.path.basename(path),
-                    "title": "Video nguồn dự phòng",
-                    "duration": int(duration),
-                    "url": "",
-                    "source": "local"
-                }
-
-                print(" -> Đã chọn video:", path)
-                break
+            if os.path.exists(frame):
+                frames.append(frame)
 
         except Exception as e:
-            print(" -> Bỏ qua video lỗi:", path, e)
+            print(" -> Lỗi trích xuất khung hình:", e)
+
+    if not frames:
+        raise RuntimeError(
+            "Không trích xuất được khung hình."
+        )
+
+    print(
+        f" -> Video {duration:.1f}s, "
+        f"có {len(frames)} khung hình."
+    )
+
+    return chosen, raw_video, frames
+
 
 if not chosen:
     raise RuntimeError(
