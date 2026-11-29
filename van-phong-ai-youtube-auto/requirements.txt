@@ -1,7 +1,6 @@
-
-google-genai
-google-auth
-google-api-python-client
-edge-tts
-gTTS
 yt-dlp
+google-genai
+edge-tts
+google-api-python-client
+google-auth
+google-auth-oauthlib
