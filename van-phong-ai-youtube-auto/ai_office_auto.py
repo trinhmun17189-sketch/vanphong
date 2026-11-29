@@ -135,9 +135,13 @@ def save_history(history: list[str]):
 
 def get_media_duration(path: str) -> float:
     cmd = [
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", path,
-    ]
+            "yt-dlp",
+            "-f", "bv*[height<=720]/b[height<=720]/bv*/b",
+            "--no-warnings",
+            *cookie_args,
+            "-o", raw_video,
+            cand["url"],
+        ]
     return float(subprocess.check_output(cmd).decode().strip())
 
 
