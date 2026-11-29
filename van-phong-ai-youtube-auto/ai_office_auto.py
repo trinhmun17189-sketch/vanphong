@@ -223,11 +223,24 @@ Hãy trả về ĐÚNG 1 đối tượng JSON (không thêm markdown ```json) g�
 - "tags": Danh sách 6 từ khóa tiếng Việt.
 - "narration": Lời bình luận lồng tiếng Việt tự nhiên, kịch tính, dài khoảng 35-55 từ (đọc hết trong 15-25 giây), không dùng emoji hay ký tự đặc biệt.
 """
-    response = client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=prompt,
-    )
-    raw_text = response.text.strip()
+    response = None
+    last_err = None
+    for model_name in GEMINI_MODELS:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+            )
+            print(f"-> Dùng model: {model_name}")
+            break
+        except Exception as exc:
+            last_err = exc
+            print(f"-> Model '{model_name}' chưa khả dụng, thử model tiếp theo...")
+
+    if response is None:
+        raise RuntimeError(f"Không gọi được Gemini API: {last_err}")
+
+    raw_text = (response.text or "").strip()
     if raw_text.startswith("```"):
         raw_text = raw_text.strip("`").replace("json", "", 1).strip()
 
