@@ -71,12 +71,31 @@ def run_command(cmd, timeout=300):
 
 def check_environment():
     for program in ["ffmpeg", "ffprobe", "yt-dlp"]:
-        subprocess.run(
-            [program, "--version"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=True
+        path = subprocess.run(
+            ["which", program],
+            capture_output=True,
+            text=True
         )
+
+        if path.returncode != 0:
+            raise RuntimeError(
+                f"Không tìm thấy chương trình: {program}"
+            )
+
+        print(f" -> Đã tìm thấy {program}: {path.stdout.strip()}")
+
+    result = subprocess.run(
+        ["ffmpeg", "-version"],
+        capture_output=True,
+        text=True
+    )
+
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"FFmpeg không chạy được: {result.stderr}"
+        )
+
+    print(" -> FFmpeg hoạt động bình thường!")
 
 
 def get_duration(path):
