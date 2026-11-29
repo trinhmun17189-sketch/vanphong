@@ -134,7 +134,7 @@ def get_fallback_story(theme: str) -> dict:
 
 
 def generate_story_script() -> dict:
-    """Dùng Gemini viết kịch bản hoạt hình kể chuyện 12-14 cảnh (~3 phút)."""
+    """Dùng Gemini viết kịch bản hoạt hình kể chuyện 12 cảnh (~3 phút)."""
     theme = random.choice(STORY_THEMES)
     print(f"[1/5] Đang viết kịch bản hoạt hình 3 phút chủ đề: {theme}", flush=True)
 
@@ -195,7 +195,7 @@ def download_scene_image(scene_prompt: str, dest: Path, seed: int) -> bool:
         url,
         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
     )
-    for attempt in range(2):
+    for _ in range(2):
         try:
             with urllib.request.urlopen(req, timeout=45) as resp:
                 img_bytes = resp.read()
@@ -207,9 +207,57 @@ def download_scene_image(scene_prompt: str, dest: Path, seed: int) -> bool:
     return False
 
 
-async def _make_tts(text: str, out_path: Path) -> None:
-    communicate = edge_tts.Communicate(text, VOICE_NAME, rate="+6%")
+async def _edge_tts_once(text: str, voice: str, out_path: Path) -> None:
+    communicate = edge_tts.Communicate(text, voice, rate="+6%")
     await communicate.save(str(out_path))
+
+
+def _google_tts_fallback(text: str, out_path: Path) -> None:
+    """Giọng đọc tiếng Việt dự phòng qua Google TTS (không cần cài thêm thư viện)."""
+    words = text.split()
+    chunks = []
+    cur = ""
+    for w in words:
+        if len(cur) + len(w) + 1 <= 160:
+            cur = f"{cur} {w}".strip()
+        else:
+            if cur:
+                chunks.append(cur)
+            cur = w
+    if cur:
+        chunks.append(cur)
+
+    audio_data = bytearray()
+    for chunk in chunks:
+        q = urllib.parse.quote(chunk)
+        url = f"https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=vi&q={q}"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+        )
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            audio_data.extend(resp.read())
+        time.sleep(0.3)
+
+    if len(audio_data) < 1000:
+        raise RuntimeError("Google TTS dự phòng không trả về âm thanh.")
+    out_path.write_bytes(bytes(audio_data))
+
+
+def create_scene_voice(text: str, out_path: Path) -> None:
+    """Thử Edge-TTS trước, nếu bị chặn thì tự động chuyển sang Google TTS dự phòng."""
+    clean_text = " ".join(text.strip().split())
+    for voice in (VOICE_NAME, "vi-VN-HoaiMyNeural"):
+        try:
+            asyncio.run(_edge_tts_once(clean_text, voice, out_path))
+            if out_path.exists() and out_path.stat().st_size > 1000:
+                return
+        except Exception as exc:
+            print(f"   (Edge-TTS {voice} lỗi: {exc}, thử phương án khác...)", flush=True)
+            time.sleep(1.5)
+
+    print("   -> Chuyển sang giọng đọc Google tiếng Việt dự phòng...", flush=True)
+    _google_tts_fallback(clean_text, out_path)
 
 
 def get_media_duration(file_path: Path) -> float:
@@ -231,15 +279,12 @@ def format_ass_time(seconds: float) -> str:
     return f"{hrs}:{mins:02d}:{secs:05.2f}"
 
 
-def split_subtitle_chunks(text: str, max_words: int = 8) -> list[str]:
-    """Chia lời thoại thành từng dòng ngắn 6-8 từ để hiện phụ đề to rõ giữa màn hình."""
+def split_subtitle_chunks(text: str, max_words: int = 7) -> list[str]:
+    """Chia lời thoại thành từng dòng ngắn 6-7 từ để hiện phụ đề to rõ giữa màn hình."""
     words = text.strip().split()
     if not words:
         return []
-    chunks = []
-    for i in range(0, len(words), max_words):
-        chunks.append(" ".join(words[i:i + max_words]))
-    return chunks
+    return [" ".join(words[i:i + max_words]) for i in range(0, len(words), max_words)]
 
 
 def build_scenes_and_subtitles(story: dict) -> tuple[list[dict], float]:
@@ -276,7 +321,7 @@ def build_scenes_and_subtitles(story: dict) -> tuple[list[dict], float]:
         img_path = SCENES_DIR / f"scene_{idx:02d}.jpg"
 
         print(f"-> Cảnh {idx}/{len(story['scenes'])}: Đang tạo giọng & vẽ hình...", flush=True)
-        asyncio.run(_make_tts(text, audio_path))
+        create_scene_voice(text, audio_path)
         dur = get_media_duration(audio_path)
 
         # Đảm bảo tổng video không vượt quá 178 giây (chuẩn Shorts 3 phút)
@@ -292,7 +337,6 @@ def build_scenes_and_subtitles(story: dict) -> tuple[list[dict], float]:
         else:
             raise RuntimeError(f"Không tải được ảnh AI cho cảnh {idx}.")
 
-        # Chia phụ đề theo tỷ lệ số từ để chữ chạy khớp giọng đọc
         chunks = split_subtitle_chunks(text, max_words=7)
         total_words = max(len(text.split()), 1)
         sub_cursor = current_time
@@ -311,6 +355,7 @@ def build_scenes_and_subtitles(story: dict) -> tuple[list[dict], float]:
             "duration": dur,
         })
         current_time += dur
+        time.sleep(1.0)
 
     SUBTITLE_FILE.write_text("\n".join(ass_lines) + "\n", encoding="utf-8")
     print(f"-> Hoàn tất {len(scenes_data)} cảnh, tổng thời lượng: {current_time:.1f}s", flush=True)
@@ -327,7 +372,6 @@ def render_final_video(scenes_data: list[dict]) -> None:
         dur = item["duration"]
         frames = max(int(dur * 25), 25)
 
-        # Xen kẽ zoom vào và zoom nhẹ để video sinh động
         if item["idx"] % 2 == 1:
             zoom_expr = "min(zoom+0.0006,1.12)"
         else:
@@ -382,7 +426,6 @@ def render_final_video(scenes_data: list[dict]) -> None:
     if FINAL_VIDEO.exists():
         FINAL_VIDEO.unlink()
 
-    # Đóng phụ đề .ass lên video
     sub_escaped = str(SUBTITLE_FILE.resolve()).replace("\\", "/").replace(":", "\\:")
     cmd_sub = [
         "ffmpeg", "-y",
