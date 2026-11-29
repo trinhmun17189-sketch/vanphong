@@ -520,7 +520,7 @@ def agent_director(candidates):
     chosen = None
     raw_video = None
 
-    for candidate in youtube + bili:
+    for candidate in bili + youtube:
         print(
             f" -> Đang tải: {candidate['title']} "
             f"({candidate['duration']}s)"
@@ -533,7 +533,40 @@ def agent_director(candidates):
             break
 
     if not chosen:
-        raise RuntimeError("Không tải được video nguồn.")
+    print(" -> Không tải được video online.")
+    print(" -> Đang tìm video MP4 dự phòng trong input...")
+
+    local_videos = (
+        glob.glob("input/*.mp4")
+        + glob.glob("input/*.mkv")
+        + glob.glob("input/*.mov")
+    )
+
+    for path in local_videos:
+        try:
+            duration = get_duration(path)
+
+            if duration > 0:
+                raw_video = path
+                chosen = {
+                    "id": os.path.basename(path),
+                    "title": "Video nguồn dự phòng",
+                    "duration": int(duration),
+                    "url": "",
+                    "source": "local"
+                }
+
+                print(" -> Đã chọn video:", path)
+                break
+
+        except Exception as e:
+            print(" -> Bỏ qua video lỗi:", path, e)
+
+if not chosen:
+    raise RuntimeError(
+        "Không có video hợp lệ. "
+        "Hãy thêm video MP4 vào thư mục input."
+    )
 
     duration = get_duration(raw_video)
     chosen["duration"] = int(duration)
