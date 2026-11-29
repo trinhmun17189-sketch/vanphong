@@ -40,6 +40,7 @@ SEARCH_QUERIES = [
 PREFERRED_MODELS = [
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
+    "gemini-3.1-flash-lite",
     "gemini-2.0-flash",
     "gemini-2.0-flash-lite",
 ]
@@ -143,8 +144,44 @@ def get_media_duration(path: str) -> float:
 
 
 # ---------------------------------------------------------------------
-# NHÂN VIÊN 1: THỢ SĂN NGUỒN (TÌM VIDEO NGƯỜI QUE BẰNG YT-DLP)
+# NHÂN VIÊN 1: THỢ SĂN NGUỒN (YOUTUBE + DỰ PHÒNG BILIBILI)
 # ---------------------------------------------------------------------
+def _search_yt_dlp(search_expr: str, source_name: str, history: list[str], extra_args: list[str]) -> list[dict]:
+    found = []
+    cmd = [
+        "yt-dlp", "--flat-playlist", "--dump-json",
+        "--no-warnings", "--ignore-errors",
+        *extra_args,
+        search_expr,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        for line in proc.stdout.splitlines():
+            if not line.strip():
+                continue
+            try:
+                info = json.loads(line)
+            except Exception:
+                continue
+            vid_id = str(info.get("id") or "").strip()
+            title = str(info.get("title") or "").strip()
+            dur = info.get("duration") or 0
+            url = info.get("url") or info.get("webpage_url") or ""
+            if not url and vid_id and source_name == "youtube":
+                url = f"[https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=){vid_id}"
+            if vid_id and url and 60 <= dur <= 360 and vid_id not in history:
+                found.append({
+                    "id": vid_id,
+                    "title": title,
+                    "duration": int(dur),
+                    "url": url,
+                    "source": source_name,
+                })
+    except Exception as e:
+        print(f" -> Bỏ qua truy vấn '{search_expr}': {e}")
+    return found
+
+
 def agent_hunter(history: list[str]) -> list[dict]:
     print("[1/5] Nhân viên Săn nguồn: Đang tìm video hoạt hình Người Que...")
     cookie_args = setup_cookies()
@@ -153,92 +190,135 @@ def agent_hunter(history: list[str]) -> list[dict]:
     candidates = []
 
     for q in queries[:3]:
-        cmd = [
-            "yt-dlp", "--flat-playlist", "--dump-json",
-            "--no-warnings", "--ignore-errors",
-            *cookie_args,
-            f"ytsearch10:{q}",
-        ]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-            for line in proc.stdout.splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    info = json.loads(line)
-                except Exception:
-                    continue
-                vid_id = info.get("id", "")
-                title = info.get("title", "")
-                dur = info.get("duration") or 0
-                url = info.get("url") or (f"[https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=){vid_id}" if vid_id else "")
-                # Lọc video dài từ 60 giây đến 6 phút (360s) và chưa từng làm
-                if vid_id and url and 60 <= dur <= 360 and vid_id not in history:
-                    candidates.append({
-                        "id": vid_id,
-                        "title": title,
-                        "duration": int(dur),
-                        "url": url,
-                    })
-        except Exception as e:
-            print(f" -> Bỏ qua từ khóa '{q}' do lỗi: {e}")
+        candidates.extend(_search_yt_dlp(f"ytsearch8:{q}", "youtube", history, cookie_args))
         if len(candidates) >= 8:
             break
 
-    if not candidates:
-        raise RuntimeError(
-            "Không tìm thấy video phù hợp hoặc YouTube đang chặn IP GitHub. "
-            "Hãy thêm Secret YT_COOKIES để vượt chặn!"
+    # Săn thêm nguồn dự phòng Bilibili (kho người que gốc, không bị YouTube chặn)
+    bili_queries = ["火柴人 打斗 动画", "火柴人 武侠"]
+    for bq in bili_queries:
+        candidates.extend(
+            _search_yt_dlp(
+                f"bilisearch6:{bq}",
+                "bilibili",
+                history,
+                ["--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"],
+            )
         )
+        if len([c for c in candidates if c["source"] == "bilibili"]) >= 4:
+            break
+
+    if not candidates:
+        raise RuntimeError("Không săn được video nguồn nào phù hợp!")
     print(f" -> Đã săn được {len(candidates)} video hoạt hình tiềm năng.")
     return candidates
 
 
 # ---------------------------------------------------------------------
-# NHÂN VIÊN 2: ĐẠO DIỄN (TẢI VIDEO + TRÍCH XUẤT KHUNG HÌNH XEM CỐT TRUYỆN)
+# NHÂN VIÊN 2: ĐẠO DIỄN (TẢI ĐA LỚP VƯỢT CHẶN + CHỤP 10 KHUNG HÌNH)
 # ---------------------------------------------------------------------
+def _try_download_single(cand: dict, cookie_args: list[str], out_template: str) -> str | None:
+    if cand["source"] == "bilibili":
+        strategies = [
+            (
+                "Bilibili",
+                [
+                    "yt-dlp",
+                    "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "-S", "res:720",
+                    "--no-warnings",
+                    "-o", out_template,
+                    cand["url"],
+                ],
+            )
+        ]
+    else:
+        # 3 lớp chiến thuật cho YouTube (tự xoay nếu bị ẩn định dạng)
+        strategies = [
+            (
+                "YT-Default+Node",
+                [
+                    "yt-dlp",
+                    "--js-runtimes", "node",
+                    "--remote-components", "ejs:github",
+                    "-S", "res:720",
+                    "-f", "bv*/b",
+                    "--no-warnings",
+                    *cookie_args,
+                    "-o", out_template,
+                    cand["url"],
+                ],
+            ),
+            (
+                "YT-WebSafari",
+                [
+                    "yt-dlp",
+                    "--js-runtimes", "node",
+                    "--remote-components", "ejs:github",
+                    "--extractor-args", "youtube:player_client=web_safari,mweb",
+                    "-f", "bv*/b",
+                    "--no-warnings",
+                    *cookie_args,
+                    "-o", out_template,
+                    cand["url"],
+                ],
+            ),
+            (
+                "YT-AndroidVR",
+                [
+                    "yt-dlp",
+                    "--extractor-args", "youtube:player_client=android_vr,ios",
+                    "-f", "bv*/b",
+                    "--no-warnings",
+                    "-o", out_template,
+                    cand["url"],
+                ],
+            ),
+        ]
+
+    for label, cmd in strategies:
+        for old_f in glob.glob(os.path.join(OUT_DIR, "source_stickman.*")):
+            os.remove(old_f)
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        except Exception:
+            continue
+        downloaded = [
+            f for f in glob.glob(os.path.join(OUT_DIR, "source_stickman.*"))
+            if not f.endswith((".part", ".ytdl")) and os.path.getsize(f) > 300_000
+        ]
+        if res.returncode == 0 and downloaded:
+            print(f" -> Tải THÀNH CÔNG bằng [{label}]: {os.path.basename(downloaded[0])}")
+            return downloaded[0]
+        err_tail = (res.stderr or "").strip().splitlines()[-1:]
+        print(f"    [{label}] thất bại: {' '.join(err_tail)}")
+    return None
+
+
 def agent_director(candidates: list[dict]) -> tuple[dict, str, list[str]]:
     print("[2/5] Nhân viên Đạo diễn: Đang tải video nguồn & chụp khung hình phân tích...")
     cookie_args = setup_cookies()
-    random.shuffle(candidates)
+
+    yt_cands = [c for c in candidates if c["source"] == "youtube"]
+    bili_cands = [c for c in candidates if c["source"] == "bilibili"]
+    random.shuffle(yt_cands)
+    random.shuffle(bili_cands)
+    ordered = yt_cands[:4] + bili_cands[:4]
 
     out_template = os.path.join(OUT_DIR, "source_stickman.%(ext)s")
     raw_video = None
     chosen = None
 
-    for cand in candidates:
-        for old_f in glob.glob(os.path.join(OUT_DIR, "source_stickman.*")):
-            os.remove(old_f)
-
-        cmd = [
-            "yt-dlp",
-            "--js-runtimes", "node",
-            "--remote-components", "ejs:github",
-            "--extractor-args", "youtube:player_client=tv,web",
-            "-f", "bestvideo[height<=720]/best[height<=720]/best",
-            "--no-warnings",
-            *cookie_args,
-            "-o", out_template,
-            cand["url"],
-        ]
-        print(f" -> Thử tải: {cand['title']} ({cand['duration']}s)")
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        downloaded = [
-            f for f in glob.glob(os.path.join(OUT_DIR, "source_stickman.*"))
-            if not f.endswith(".part") and os.path.getsize(f) > 500_000
-        ]
-        if res.returncode == 0 and downloaded:
-            raw_video = downloaded[0]
+    for cand in ordered:
+        print(f" -> Thử tải ({cand['source']}): {cand['title']} ({cand['duration']}s)")
+        raw_video = _try_download_single(cand, cookie_args, out_template)
+        if raw_video:
             chosen = cand
             break
-        else:
-            err_tail = (res.stderr or "").strip().splitlines()[-2:]
-            print(f" -> Không tải được video này: {' | '.join(err_tail)}")
 
     if not chosen or not raw_video:
         raise RuntimeError(
-            "Tải video nguồn thất bại (khả năng cao YouTube chặn IP GitHub Actions hoặc Cookies hết hạn). "
-            "Hãy kiểm tra lại Secret YT_COOKIES!"
+            "Tải video nguồn thất bại trên cả YouTube và Bilibili. Hãy kiểm tra lại log phía trên!"
         )
 
     # Trích xuất 10 khung hình rải đều video để Gemini "xem" diễn biến thật
@@ -269,7 +349,6 @@ def agent_director(candidates: list[dict]) -> tuple[dict, str, list[str]]:
 def agent_scriptwriter(client: genai.Client, video_info: dict, frame_paths: list[str]) -> dict:
     print("[3/5] Nhân viên Biên kịch: Đang xem khung hình & viết thuyết minh võ hiệp...")
     dur = video_info["duration"]
-    # Tốc độ đọc nhanh khoảng 4 từ/giây -> tính số đoạn thoại vừa khít video
     target_segments = max(10, min(28, int(dur / 8)))
 
     prompt = f"""
@@ -313,7 +392,6 @@ Trả về JSON đúng cấu trúc:
 # NHÂN VIÊN 4: BIÊN TẬP (LỒNG TIẾNG + PHỤ ĐỀ + LÁCH BẢN QUYỀN FFMPEG)
 # ---------------------------------------------------------------------
 async def generate_tts(text: str, out_mp3: str):
-    # Giọng nam đọc nhanh kiểu review hoạt hình Người Que
     communicate = edge_tts.Communicate(text, voice="vi-VN-NamMinhNeural", rate="+12%", pitch="+0Hz")
     await communicate.save(out_mp3)
 
@@ -366,7 +444,6 @@ def agent_editor(raw_video: str, script: dict) -> str:
     if not audio_files:
         raise RuntimeError("Không tạo được file giọng đọc nào!")
 
-    # Ghép toàn bộ giọng đọc thành 1 file audio duy nhất
     concat_audio_txt = os.path.join(OUT_DIR, "concat_audio.txt")
     with open(concat_audio_txt, "w", encoding="utf-8") as f:
         for af in audio_files:
@@ -381,14 +458,11 @@ def agent_editor(raw_video: str, script: dict) -> str:
     audio_dur = get_media_duration(full_voice)
     vid_dur = get_media_duration(raw_video)
 
-    # Tạo file phụ đề ASS
     ass_path = os.path.join(OUT_DIR, "subs.ass")
     build_ass_subtitles(sub_entries, ass_path)
 
-    # Tính hệ số chỉnh tốc độ nhẹ (giữ trong khoảng 0.85 - 1.25 để chuyển động đánh nhau vẫn tự nhiên)
     speed_factor = max(0.85, min(1.25, audio_dur / max(vid_dur, 1.0)))
 
-    # Bộ lọc lách bản quyền: lật ngang + zoom 6% cắt viền + tăng tương phản/màu + gắn phụ đề
     ass_escaped = ass_path.replace("\\", "/").replace(":", "\\:")
     vf_chain = (
         f"setpts={speed_factor:.4f}*PTS,"
@@ -445,7 +519,7 @@ def agent_publisher(video_path: str, script: dict):
             "title": script["youtube_title"][:95],
             "description": script["youtube_description"],
             "tags": script.get("tags", []),
-            "categoryId": "1",  # Film & Animation
+            "categoryId": "1",
         },
         "status": {
             "privacyStatus": "public",
