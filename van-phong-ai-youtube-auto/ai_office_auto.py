@@ -1,484 +1,287 @@
-import os
-import glob
-import json
-import time
-import random
 import asyncio
+import json
+import os
 import subprocess
+import sys
+from pathlib import Path
+
 import edge_tts
 from google import genai
-from google.genai import types
+from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-# =====================================================================
-# VĂN PHÒNG AI 5 NHÂN VIÊN - SĂN BILIBILI & REVIEW NGƯỜI QUE (16:9)
-# =====================================================================
+# ================= CẤU HÌNH NHANH =================
+# Bạn có thể đổi từ khóa tìm Shorts hoặc dán link tab /shorts của 1 kênh cụ thể
+# Ví dụ kênh: "https://www.youtube.com/@PIERCEanimations/shorts"
+# Ví dụ tìm kiếm: "ytsearch10:stickman fight #shorts"
+SOURCE_URL_OR_SEARCH = os.getenv(
+    "SOURCE_URL_OR_SEARCH",
+    "ytsearch10:stickman fight animation #shorts",
+)
+VOICE_NAME = "vi-VN-NamMinhNeural"  # Giọng nam tiếng Việt
+GEMINI_MODEL = "gemini-2.5-flash"
 
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-YT_CLIENT_ID = os.environ.get("YT_CLIENT_ID", "").strip()
-YT_CLIENT_SECRET = os.environ.get("YT_CLIENT_SECRET", "").strip()
-YT_REFRESH_TOKEN = os.environ.get("YT_REFRESH_TOKEN", "").strip()
-
-HISTORY_FILE = "posted_topics.json"
-OUT_DIR = "output"
-INPUT_DIR = "input"
-os.makedirs(OUT_DIR, exist_ok=True)
-
-BILI_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-
-# Từ khóa săn hoạt hình người que võ hiệp gốc trên Bilibili
-SEARCH_QUERIES = [
-    "火柴人 打斗 动画",
-    "火柴人 武侠 动画",
-    "火柴人 功夫 动画",
-    "火柴人 战斗 动画",
-    "火柴人 剑客 打斗",
-]
-
-PREFERRED_MODELS = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-3.1-flash-lite",
-    "gemini-2.0-flash",
-    "gemini-2.0-flash-lite",
-]
-
-BLOCKED_MODEL_KEYWORDS = ("image", "imagen", "veo", "audio", "tts", "embedding", "live", "aqa")
-_RESOLVED_MODELS_CACHE: list[str] | None = None
+BASE_DIR = Path(__file__).resolve().parent
+OUTPUT_DIR = BASE_DIR / "output"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+POSTED_FILE = BASE_DIR / "posted_topics.json"
+RAW_VIDEO = OUTPUT_DIR / "raw_short.mp4"
+VOICE_FILE = OUTPUT_DIR / "voice.mp3"
+FINAL_VIDEO = OUTPUT_DIR / "final_short.mp4"
 
 
-def _resolve_available_models(client: genai.Client) -> list[str]:
-    global _RESOLVED_MODELS_CACHE
-    if _RESOLVED_MODELS_CACHE is not None:
-        return _RESOLVED_MODELS_CACHE
-
-    found: list[str] = []
+def load_posted_ids() -> list[str]:
+    if not POSTED_FILE.exists():
+        return []
     try:
-        for m in client.models.list():
-            name = (getattr(m, "name", "") or "").replace("models/", "")
-            low = name.lower()
-            if not name or "gemini" not in low or any(k in low for k in BLOCKED_MODEL_KEYWORDS):
-                continue
-            if name not in found:
-                found.append(name)
+        data = json.loads(POSTED_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
     except Exception:
-        pass
-
-    ordered = [p for p in PREFERRED_MODELS if p in found]
-    for name in found:
-        if "flash" in name.lower() and name not in ordered:
-            ordered.append(name)
-    for name in found:
-        if name not in ordered:
-            ordered.append(name)
-
-    _RESOLVED_MODELS_CACHE = ordered if ordered else PREFERRED_MODELS
-    return _RESOLVED_MODELS_CACHE
+        return []
 
 
-def _generate_with_fallback(client: genai.Client, contents, config: types.GenerateContentConfig):
-    candidates = _resolve_available_models(client)
-    last_err = None
-    for model_name in candidates:
-        for attempt in range(2):
-            try:
-                res = client.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=config,
-                )
-                return res, model_name
-            except Exception as e:
-                last_err = e
-                err_str = str(e).lower()
-                if any(k in err_str for k in ("404", "not found", "503", "unavailable", "429", "quota", "resource_exhausted")):
-                    if ("503" in err_str or "unavailable" in err_str) and attempt == 0:
-                        time.sleep(2)
-                        continue
-                    print(f" -> Model {model_name} bận/không hỗ trợ, chuyển model tiếp...")
-                    break
-                raise
-    raise last_err
+def save_posted_id(video_id: str) -> None:
+    posted = load_posted_ids()
+    if video_id not in posted:
+        posted.append(video_id)
+    POSTED_FILE.write_text(
+        json.dumps(posted, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
 
 
-def _parse_json_response(raw_text: str) -> dict:
-    cleaned = (raw_text or "").strip()
-    if cleaned.startswith("```"):
-        lines = cleaned.splitlines()
-        if lines and lines[0].startswith("```"):
-            lines = lines[1:]
-        if lines and lines[-1].strip() == "```":
-            lines = lines[:-1]
-        cleaned = "\n".join(lines).strip()
-    return json.loads(cleaned)
+def fetch_latest_short() -> dict:
+    """Tìm và tải 1 video Shorts mới nhất chưa từng đăng."""
+    posted_ids = set(load_posted_ids())
+    print(f"[1/5] Đang tìm video Shorts từ: {SOURCE_URL_OR_SEARCH}")
 
-
-def load_history() -> list[str]:
-    if os.path.exists(HISTORY_FILE):
-        with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    return []
-
-
-def save_history(history: list[str]):
-    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(history[-300:], f, ensure_ascii=False, indent=2)
-
-
-def get_media_duration(path: str) -> float:
-    cmd = [
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", path,
+    # Lấy danh sách metadata nhanh
+    cmd_list = [
+        "yt-dlp",
+        "--flat-playlist",
+        "--dump-json",
+        "--playlist-end", "15",
+        "--extractor-args", "youtube:player_client=android,ios",
+        SOURCE_URL_OR_SEARCH,
     ]
-    return float(subprocess.check_output(cmd).decode().strip())
+    res = subprocess.run(cmd_list, capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"Lỗi tìm video yt-dlp:\n{res.stderr}")
 
-
-# ---------------------------------------------------------------------
-# NHÂN VIÊN 1: THỢ SĂN NGUỒN (SĂN TRỰC TIẾP TRÊN BILIBILI)
-# ---------------------------------------------------------------------
-def agent_hunter(history: list[str]) -> list[dict]:
-    print("[1/5] Nhân viên Săn nguồn: Đang săn hoạt hình Người Que trên Bilibili...")
-    queries = SEARCH_QUERIES[:]
-    random.shuffle(queries)
-    candidates = []
-    seen_ids = set()
-
-    for q in queries[:3]:
-        cmd = [
-            "yt-dlp", "--flat-playlist", "--dump-json",
-            "--no-warnings", "--ignore-errors",
-            "--user-agent", BILI_UA,
-            f"bilisearch10:{q}",
-        ]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-            for line in proc.stdout.splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    info = json.loads(line)
-                except Exception:
-                    continue
-                vid_id = str(info.get("id") or "").strip()
-                title = str(info.get("title") or "").strip()
-                dur = info.get("duration") or 0
-                url = info.get("url") or info.get("webpage_url") or ""
-                if not url and vid_id:
-                    url = f"[https://www.bilibili.com/video/](https://www.bilibili.com/video/){vid_id}"
-                # Lọc video dài 60s - 360s (1-6 phút) và chưa từng làm
-                if vid_id and url and 60 <= dur <= 360 and vid_id not in history and vid_id not in seen_ids:
-                    seen_ids.add(vid_id)
-                    candidates.append({
-                        "id": vid_id,
-                        "title": title,
-                        "duration": int(dur),
-                        "url": url,
-                    })
-        except Exception as e:
-            print(f" -> Bỏ qua từ khóa '{q}': {e}")
-        if len(candidates) >= 10:
-            break
-
-    print(f" -> Đã săn được {len(candidates)} video Người Que từ Bilibili.")
-    return candidates
-
-
-# ---------------------------------------------------------------------
-# NHÂN VIÊN 2: ĐẠO DIỄN (TẢI VIDEO BILIBILI + CHỤP 10 KHUNG HÌNH)
-# ---------------------------------------------------------------------
-def agent_director(candidates: list[dict], history: list[str]) -> tuple[dict, str, list[str]]:
-    print("[2/5] Nhân viên Đạo diễn: Đang tải video nguồn từ Bilibili...")
-    random.shuffle(candidates)
-
-    out_template = os.path.join(OUT_DIR, "source_stickman.%(ext)s")
-    raw_video = None
     chosen = None
-
-    for cand in candidates[:8]:
-        for old_f in glob.glob(os.path.join(OUT_DIR, "source_stickman.*")):
-            os.remove(old_f)
-
-        cmd = [
-            "yt-dlp",
-            "--user-agent", BILI_UA,
-            "--referer", "[https://www.bilibili.com/](https://www.bilibili.com/)",
-            "-f", "bv*[height<=720]/b[height<=720]/bv*/b",
-            "--no-warnings",
-            "-o", out_template,
-            cand["url"],
-        ]
-        print(f" -> Thử tải: {cand['title']} ({cand['duration']}s)")
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        except Exception as e:
-            print(f" -> Lỗi timeout/kết nối: {e}")
+    for line in res.stdout.splitlines():
+        if not line.strip():
             continue
+        item = json.loads(line)
+        vid = item.get("id")
+        duration = item.get("duration") or 0
+        # Bỏ qua video đã đăng hoặc video dài hơn 65 giây
+        if not vid or vid in posted_ids:
+            continue
+        if duration and duration > 65:
+            continue
+        chosen = {
+            "id": vid,
+            "title": item.get("title", "Stickman Action Short"),
+            "url": f"https://www.youtube.com/watch?v={vid}",
+        }
+        break
 
-        downloaded = [
-            f for f in glob.glob(os.path.join(OUT_DIR, "source_stickman.*"))
-            if not f.endswith((".part", ".ytdl")) and os.path.getsize(f) > 300_000
-        ]
-        if res.returncode == 0 and downloaded:
-            raw_video = downloaded[0]
-            chosen = cand
-            print(f" -> Tải thành công: {os.path.basename(raw_video)}")
-            break
-        else:
-            err_tail = (res.stderr or "").strip().splitlines()[-1:]
-            print(f" -> Bỏ qua video này: {' '.join(err_tail)}")
+    if not chosen:
+        raise RuntimeError("Không tìm thấy video Shorts mới nào chưa đăng.")
 
-    # Dự phòng: nếu Bilibili lỗi mạng, tự tìm video trong thư mục input/
-    if not chosen and os.path.isdir(INPUT_DIR):
-        local_files = sorted(glob.glob(os.path.join(INPUT_DIR, "*.mp4")))
-        for lf in local_files:
-            lid = f"local_{os.path.basename(lf)}"
-            if lid not in history:
-                raw_video = lf
-                chosen = {"id": lid, "title": os.path.basename(lf), "duration": 0, "url": lf}
-                print(f" -> Dùng video dự phòng trong input/: {lf}")
-                break
+    print(f"-> Đã chọn: {chosen['title']} ({chosen['url']})")
 
-    if not chosen or not raw_video:
-        raise RuntimeError("Không tải được video từ Bilibili và cũng không có video dự phòng trong thư mục input/.")
+    if RAW_VIDEO.exists():
+        RAW_VIDEO.unlink()
 
-    # Trích xuất 10 khung hình rải đều video để Gemini xem diễn biến
-    dur = get_media_duration(raw_video)
-    chosen["duration"] = int(dur)
-    frame_paths = []
-    num_frames = 10
-    for i in range(num_frames):
-        ts = max(1.0, (dur * (i + 0.5)) / num_frames)
-        fp = os.path.join(OUT_DIR, f"frame_{i:02d}.jpg")
-        subprocess.run(
-            [
-                "ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", raw_video,
-                "-vframes", "1", "-vf", "scale=640:-1", "-q:v", "4", fp,
-            ],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        if os.path.exists(fp):
-            frame_paths.append(fp)
+    cmd_dl = [
+        "yt-dlp",
+        "-f", "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "--merge-output-format", "mp4",
+        "--extractor-args", "youtube:player_client=android,ios",
+        "-o", str(RAW_VIDEO),
+        chosen["url"],
+    ]
+    dl = subprocess.run(cmd_dl, capture_output=True, text=True, check=False)
+    if dl.returncode != 0 or not RAW_VIDEO.exists():
+        raise RuntimeError(f"Lỗi tải video:\n{dl.stderr}")
 
-    print(f" -> Đã sẵn sàng video ({int(dur)}s) và chụp {len(frame_paths)} khung hình.")
-    return chosen, raw_video, frame_paths
+    print(f"-> Đã tải xong: {RAW_VIDEO}")
+    return chosen
 
 
-# ---------------------------------------------------------------------
-# NHÂN VIÊN 3: BIÊN KỊCH REVIEW (XEM ẢNH & VIẾT THUYẾT MINH KIỂU NGƯỜI QUE)
-# ---------------------------------------------------------------------
-def agent_scriptwriter(client: genai.Client, video_info: dict, frame_paths: list[str]) -> dict:
-    print("[3/5] Nhân viên Biên kịch: Đang xem khung hình & viết thuyết minh võ hiệp...")
-    dur = video_info["duration"]
-    target_segments = max(10, min(28, int(dur / 8)))
+def generate_script_and_metadata(source_title: str) -> dict:
+    """Dùng Gemini viết kịch bản lồng tiếng ngắn + tiêu đề/mô tả YouTube Shorts."""
+    print("[2/5] Đang tạo kịch bản & tiêu đề bằng Gemini...")
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("Thiếu biến môi trường GEMINI_API_KEY.")
 
+    client = genai.Client(api_key=api_key)
     prompt = f"""
-Bạn là Biên kịch chuyên thuyết minh hoạt hình Người Que võ hiệp (phong cách kênh YouTube "Nguoi Que").
-Tiêu đề gốc của video: "{video_info['title']}"
-Thời lượng video: {dur} giây.
-Tôi gửi kèm {len(frame_paths)} khung hình chụp theo đúng thứ tự thời gian từ đầu đến cuối video.
+Bạn là biên tập viên YouTube Shorts tiếng Việt chuyên làm video người que / hành động kịch tính.
+Dựa vào tiêu đề video gốc: "{source_title}"
 
-Hãy quan sát kỹ các khung hình và viết kịch bản thuyết minh tiếng Việt theo đúng diễn biến hành động trong ảnh:
-- Phong cách: Kể chuyện võ hiệp kịch tính xen lẫn hài hước kiểu review phim Trung Quốc (có thể dùng từ vui như "ăn cơm hộp", "bay màu", "ao chình", "đại hội tỷ võ", đặt tên nhân vật dễ nhớ như Tiểu Lam, Tiểu Hắc, Hắc Y Nhân...).
-- Mở đầu phải cuốn hút ngay lập tức, dẫn dắt mạch lạc từ đầu đến cao trào cuối video.
-- Chia thành đúng {target_segments} câu/đoạn thoại ngắn (mỗi đoạn 18-30 chữ) để đọc vừa khít thời lượng {dur} giây.
-
-Trả về JSON đúng cấu trúc:
-{{
-  "youtube_title": "Hoạt Hình Người Que | Tiêu đề võ hiệp giật tít hấp dẫn dưới 85 ký tự",
-  "youtube_description": "Mô tả ngắn 2-3 dòng về tập phim kèm hashtag #hoathinhnguoique #nguoique #stickman #reviewphim",
-  "tags": ["hoat hinh nguoi que", "nguoi que", "stickman fight", "review hoat hinh", "vo hiep"],
-  "segments": [
-    "Đoạn lời thuyết minh 1...",
-    "Đoạn lời thuyết minh 2..."
-  ]
-}}
+Hãy trả về ĐÚNG 1 đối tượng JSON (không thêm markdown ```json) gồm các trường:
+- "title": Tiêu đề YouTube Shorts tiếng Việt thật cuốn hút, dưới 70 ký tự, có kèm #shorts.
+- "description": Mô tả ngắn 2-3 dòng tiếng Việt kèm 4 hashtag liên quan (#shorts #stickman #hoathinh #nguoique).
+- "tags": Danh sách 6 từ khóa tiếng Việt không dấu/có dấu.
+- "narration": Lời bình luận lồng tiếng Việt kịch tính, tự nhiên, dài khoảng 35-55 từ (đọc hết trong 15-25 giây), không dùng emoji hay ký tự đặc biệt.
 """
-    parts = [prompt]
-    for fp in frame_paths:
-        with open(fp, "rb") as f:
-            parts.append(types.Part.from_bytes(data=f.read(), mime_type="image/jpeg"))
-
-    res, used_model = _generate_with_fallback(
-        client=client,
-        contents=parts,
-        config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.75),
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=prompt,
     )
-    script = _parse_json_response(res.text)
-    print(f" -> Đã viết xong {len(script['segments'])} đoạn thuyết minh (dùng {used_model}).")
-    return script
+    raw_text = response.text.strip()
+    if raw_text.startswith("```"):
+        raw_text = raw_text.strip("`").replace("json", "", 1).strip()
+
+    data = json.loads(raw_text)
+    print(f"-> Tiêu đề mới: {data['title']}")
+    return data
 
 
-# ---------------------------------------------------------------------
-# NHÂN VIÊN 4: BIÊN TẬP (LỒNG TIẾNG + PHỤ ĐỀ + LÁCH BẢN QUYỀN FFMPEG)
-# ---------------------------------------------------------------------
-async def generate_tts(text: str, out_mp3: str):
-    communicate = edge_tts.Communicate(text, voice="vi-VN-NamMinhNeural", rate="+12%", pitch="+0Hz")
-    await communicate.save(out_mp3)
+async def _make_tts(text: str, out_path: Path) -> None:
+    communicate = edge_tts.Communicate(text, VOICE_NAME, rate="+8%")
+    await communicate.save(str(out_path))
 
 
-def _fmt_ass_time(sec: float) -> str:
-    h = int(sec // 3600)
-    m = int((sec % 3600) // 60)
-    s = sec % 60
-    return f"{h}:{m:02d}:{s:05.2f}"
+def create_voiceover(text: str) -> None:
+    print("[3/5] Đang tạo giọng đọc tiếng Việt...")
+    if VOICE_FILE.exists():
+        VOICE_FILE.unlink()
+    asyncio.run(_make_tts(text, VOICE_FILE))
+    print(f"-> Đã tạo giọng đọc: {VOICE_FILE}")
 
 
-def build_ass_subtitles(sub_entries: list[tuple[float, float, str]], out_ass: str):
-    header = """[Script Info]
-ScriptType: v4.00+
-PlayResX: 1280
-PlayResY: 720
-
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,DejaVu Sans,34,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,3,1,2,40,40,36,1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
-    lines = [header]
-    for st, en, txt in sub_entries:
-        clean = txt.replace("\n", " ").replace("{", "").replace("}", "").strip()
-        lines.append(f"Dialogue: 0,{_fmt_ass_time(st)},{_fmt_ass_time(en)},Default,,0,0,0,,{clean}\n")
-    with open(out_ass, "w", encoding="utf-8") as f:
-        f.writelines(lines)
+def get_media_duration(file_path: Path) -> float:
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(file_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return float(res.stdout.strip())
 
 
-def agent_editor(raw_video: str, script: dict) -> str:
-    print("[4/5] Nhân viên Biên tập: Đang thu âm, tạo phụ đề & xử lý hình ảnh...")
-    audio_files = []
-    sub_entries = []
-    cursor = 0.0
+def render_final_short() -> None:
+    """Ghép video dọc 9:16 (1080x1920), lặp hình nếu ngắn hơn giọng đọc, trộn tiếng Việt."""
+    print("[4/5] Đang dựng video Shorts 9:16 bằng FFmpeg...")
+    if FINAL_VIDEO.exists():
+        FINAL_VIDEO.unlink()
 
-    for idx, seg_text in enumerate(script["segments"]):
-        seg_text = (seg_text or "").strip()
-        if not seg_text:
-            continue
-        mp3_path = os.path.join(OUT_DIR, f"seg_{idx:03d}.mp3")
-        asyncio.run(generate_tts(seg_text, mp3_path))
-        d = get_media_duration(mp3_path)
-        audio_files.append(mp3_path)
-        sub_entries.append((cursor, cursor + d, seg_text))
-        cursor += d
+    voice_dur = get_media_duration(VOICE_FILE)
+    target_dur = min(max(voice_dur + 0.8, 10.0), 59.0)
 
-    if not audio_files:
-        raise RuntimeError("Không tạo được file giọng đọc nào!")
-
-    concat_audio_txt = os.path.join(OUT_DIR, "concat_audio.txt")
-    with open(concat_audio_txt, "w", encoding="utf-8") as f:
-        for af in audio_files:
-            f.write(f"file '{os.path.abspath(af)}'\n")
-
-    full_voice = os.path.join(OUT_DIR, "full_voice.mp3")
-    subprocess.run(
-        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_audio_txt, "-c", "copy", full_voice],
-        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    # Lặp video gốc nếu ngắn hơn giọng đọc, scale & pad thành khung dọc 1080x1920
+    filter_complex = (
+        "[0:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
+        "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,setsar=1[v];"
+        "[1:a]volume=1.3[a]"
     )
 
-    audio_dur = get_media_duration(full_voice)
-    vid_dur = get_media_duration(raw_video)
-
-    ass_path = os.path.join(OUT_DIR, "subs.ass")
-    build_ass_subtitles(sub_entries, ass_path)
-
-    speed_factor = max(0.85, min(1.25, audio_dur / max(vid_dur, 1.0)))
-
-    ass_escaped = ass_path.replace("\\", "/").replace(":", "\\:")
-    vf_chain = (
-        f"setpts={speed_factor:.4f}*PTS,"
-        f"hflip,"
-        f"scale=1360:765:force_original_aspect_ratio=increase,"
-        f"crop=1280:720,"
-        f"eq=contrast=1.06:saturation=1.12,"
-        f"fps=30,setsar=1,"
-        f"ass='{ass_escaped}'"
-    )
-
-    final_mp4 = os.path.join(OUT_DIR, "final_short.mp4")
     cmd = [
         "ffmpeg", "-y",
-        "-stream_loop", "-1", "-i", raw_video,
-        "-i", full_voice,
-        "-map", "0:v:0", "-map", "1:a:0",
-        "-vf", vf_chain,
-        "-af", "loudnorm=I=-13:TP=-1.0:LRA=6,volume=1.2",
-        "-t", f"{audio_dur + 0.5:.2f}",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "44100",
+        "-stream_loop", "-1",
+        "-i", str(RAW_VIDEO),
+        "-i", str(VOICE_FILE),
+        "-filter_complex", filter_complex,
+        "-map", "[v]",
+        "-map", "[a]",
+        "-t", f"{target_dur:.2f}",
+        "-c:v", "libx264",
+        "-preset", "fast",
         "-pix_fmt", "yuv420p",
-        final_mp4,
+        "-c:a", "aac",
+        "-b:a", "192k",
+        str(FINAL_VIDEO),
     ]
-    subprocess.run(cmd, check=True)
-    print(f" -> Đã xuất xong video Review Người Que ({audio_dur:.1f}s): {final_mp4}")
-    return final_mp4
+    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if res.returncode != 0 or not FINAL_VIDEO.exists():
+        raise RuntimeError(f"Lỗi dựng video FFmpeg:\n{res.stderr}")
+    print(f"-> Đã xuất video hoàn chỉnh: {FINAL_VIDEO}")
 
 
-# ---------------------------------------------------------------------
-# NHÂN VIÊN 5: CẮM KÊNH (ĐĂNG YOUTUBE TỰ ĐỘNG)
-# ---------------------------------------------------------------------
-def agent_publisher(video_path: str, script: dict):
-    print("[5/5] Nhân viên Cắm kênh: Đang tải video lên YouTube...")
+def get_youtube_service():
+    """Hỗ trợ cả 2 kiểu Secret: YOUTUBE_TOKEN_JSON hoặc bộ 3 CLIENT_ID/SECRET/REFRESH_TOKEN."""
+    token_json = os.getenv("YOUTUBE_TOKEN_JSON")
+    if token_json:
+        info = json.loads(token_json)
+        creds = Credentials.from_authorized_user_info(info)
+    else:
+        client_id = os.getenv("YOUTUBE_CLIENT_ID")
+        client_secret = os.getenv("YOUTUBE_CLIENT_SECRET")
+        refresh_token = os.getenv("YOUTUBE_REFRESH_TOKEN")
+        if not all([client_id, client_secret, refresh_token]):
+            raise RuntimeError(
+                "Thiếu Secret YouTube (cần YOUTUBE_TOKEN_JSON hoặc bộ 3 YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET, YOUTUBE_REFRESH_TOKEN)."
+            )
+        creds = Credentials(
+            token=None,
+            refresh_token=refresh_token,
+            token_uri="https://oauth2.googleapis.com/token",
+            client_id=client_id,
+            client_secret=client_secret,
+            scopes=["https://www.googleapis.com/auth/youtube.upload"],
+        )
 
-    if not (YT_CLIENT_ID and YT_CLIENT_SECRET and YT_REFRESH_TOKEN):
-        print(" -> Chưa cấu hình YouTube OAuth Secrets. Video đã lưu ở output/final_short.mp4")
-        return
+    if not creds.valid:
+        creds.refresh(Request())
 
-    creds = Credentials(
-        token=None,
-        refresh_token=YT_REFRESH_TOKEN,
-        token_uri="[https://oauth2.googleapis.com/token](https://oauth2.googleapis.com/token)",
-        client_id=YT_CLIENT_ID,
-        client_secret=YT_CLIENT_SECRET,
-        scopes=["[https://www.googleapis.com/auth/youtube.upload](https://www.googleapis.com/auth/youtube.upload)"],
-    )
+    return build("youtube", "v3", credentials=creds)
 
-    youtube = build("youtube", "v3", credentials=creds)
+
+def upload_to_youtube(meta: dict) -> str:
+    print("[5/5] Đang đăng video lên YouTube Shorts...")
+    youtube = get_youtube_service()
 
     body = {
         "snippet": {
-            "title": script["youtube_title"][:95],
-            "description": script["youtube_description"],
-            "tags": script.get("tags", []),
-            "categoryId": "1",
+            "title": meta["title"][:100],
+            "description": meta["description"],
+            "tags": meta.get("tags", ["shorts", "stickman"]),
+            "categoryId": "24",  # Entertainment
         },
         "status": {
-            "privacyStatus": "public",
+            "privacyStatus": os.getenv("YOUTUBE_PRIVACY", "public"),
             "selfDeclaredMadeForKids": False,
         },
     }
 
-    media = MediaFileUpload(video_path, chunksize=8 * 1024 * 1024, resumable=True, mimetype="video/mp4")
-    req = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    media = MediaFileUpload(
+        str(FINAL_VIDEO),
+        mimetype="video/mp4",
+        resumable=True,
+    )
+    request = youtube.videos().insert(
+        part="snippet,status",
+        body=body,
+        media_body=media,
+    )
+    response = request.execute()
+    video_id = response["id"]
+    print(f"-> ĐĂNG THÀNH CÔNG! Link: https://youtube.com/shorts/{video_id}")
+    return video_id
 
-    response = None
-    while response is None:
-        status, response = req.next_chunk()
-        if status:
-            print(f" -> Đang tải video: {int(status.progress() * 100)}%")
 
-    vid_id = response.get("id")
-    print(f" -> ĐĂNG THÀNH CÔNG! Video ID: {vid_id}")
-    print(f" -> Link video: [https://www.youtube.com/watch?v=](https://www.youtube.com/watch?v=){vid_id}")
-
-
-def main():
-    if not GEMINI_API_KEY:
-        raise RuntimeError("Thiếu GEMINI_API_KEY!")
-    client = genai.Client(api_key=GEMINI_API_KEY)
-    history = load_history()
-
-    candidates = agent_hunter(history)
-    chosen, raw_video, frame_paths = agent_director(candidates, history)
-    script = agent_scriptwriter(client, chosen, frame_paths)
-    video_path = agent_editor(raw_video, script)
-    agent_publisher(video_path, script)
-
-    history.append(chosen["id"])
-    save_history(history)
-    print("=== HOÀN TẤT CA LÀM VIỆC REVIEW NGƯỜI QUE ===")
+def main() -> None:
+    video = fetch_latest_short()
+    meta = generate_script_and_metadata(video["title"])
+    create_voiceover(meta["narration"])
+    render_final_short()
+    upload_to_youtube(meta)
+    save_posted_id(video["id"])
+    print("HOÀN TẤT TOÀN BỘ QUY TRÌNH!")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as exc:
+        print(f"[LỖI] {exc}", file=sys.stderr)
+        sys.exit(1)
