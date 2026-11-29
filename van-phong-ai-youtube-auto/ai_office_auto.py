@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import random
@@ -38,8 +39,8 @@ STYLE_PROMPT = (
 MAX_VIDEO_SECONDS = 178.0  # Tối đa 3 phút chuẩn YouTube Shorts
 VOICE_NAME = "vi-VN-NamMinhNeural"  # Giọng nam tiếng Việt
 GEMINI_MODELS = [
-    "gemini-3.8-flash",
     "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
     "gemini-2.5-flash-lite",
 ]
 
@@ -183,28 +184,115 @@ Yêu cầu bắt buộc:
     return get_fallback_story(theme)
 
 
-def download_scene_image(scene_prompt: str, dest: Path, seed: int) -> bool:
-    """Tải ảnh hoạt hình 9:16 đúng phong cách từ Pollinations.ai (miễn phí, không cần key)."""
+def _draw_procedural_cartoon_scene(dest: Path, idx: int) -> None:
+    """
+    Lớp dự phòng 3: Tự vẽ bối cảnh làng quê Việt Nam + 2 nhân vật hoạt hình hạt đậu
+    bằng FFmpeg để luôn tạo được hình 1080x1920 sắc nét kể cả khi web vẽ AI bị chặn.
+    """
+    # Đổi biểu cảm/vị trí nhân vật nhẹ theo từng cảnh để khung hình sinh động
+    char1_x = 290 + ((idx * 17) % 60)
+    char2_x = 520 - ((idx * 13) % 50)
+    sky_color = "0x87CEEB" if idx % 3 != 0 else "0x98D8F0"
+
+    vf = (
+        # Nền trời + ruộng lúa xanh + sân gạch đỏ
+        f"drawbox=x=0:y=0:w=1080:h=980:color={sky_color}:t=fill,"
+        "drawbox=x=0:y=980:w=1080:h=340:color=0x5D9C49:t=fill,"
+        "drawbox=x=0:y=1320:w=1080:h=600:color=0xB85D43:t=fill,"
+        # Bụi cây làng quê
+        "drawbox=x=60:y=680:w=220:h=300:color=0x3E7B27:t=fill,"
+        "drawbox=x=800:y=650:w=240:h=330:color=0x3E7B27:t=fill,"
+        # Hai trụ cổng gạch đỏ ở hai bên giống ảnh mẫu
+        "drawbox=x=40:y=780:w=120:h=620:color=0x9E3B24:t=fill,"
+        "drawbox=x=920:y=780:w=120:h=620:color=0x9E3B24:t=fill,"
+        "drawbox=x=25:y=730:w=150:h=55:color=0x7A2815:t=fill,"
+        "drawbox=x=905:y=730:w=150:h=55:color=0x7A2815:t=fill,"
+        # Nhân vật 1 (người hạt đậu áo vàng)
+        f"drawbox=x={char1_x}:y=930:w=135:h=260:color=0xF6C945:t=fill,"
+        f"drawbox=x={char1_x+15}:y=830:w=105:h=115:color=0xFFE0BD:t=fill,"
+        f"drawbox=x={char1_x+15}:y=815:w=105:h=35:color=0x2B2B2B:t=fill,"
+        f"drawbox=x={char1_x+35}:y=875:w=16:h=16:color=0x111111:t=fill,"
+        f"drawbox=x={char1_x+75}:y=875:w=16:h=16:color=0x111111:t=fill,"
+        f"drawbox=x={char1_x+45}:y=910:w=36:h=10:color=0x111111:t=fill,"
+        f"drawbox=x={char1_x+40}:y=1190:w=12:h=150:color=0x222222:t=fill,"
+        f"drawbox=x={char1_x+82}:y=1190:w=12:h=150:color=0x222222:t=fill,"
+        # Nhân vật 2 (lão già hạt đậu mũ xanh lá)
+        f"drawbox=x={char2_x}:y=900:w=150:h=290:color=0x7A6855:t=fill,"
+        f"drawbox=x={char2_x+20}:y=795:w=110:h=120:color=0xF5CFA0:t=fill,"
+        f"drawbox=x={char2_x+15}:y=765:w=120:h=42:color=0x3B7A3E:t=fill,"
+        f"drawbox=x={char2_x+42}:y=845:w=18:h=16:color=0x111111:t=fill,"
+        f"drawbox=x={char2_x+85}:y=845:w=18:h=16:color=0x111111:t=fill,"
+        f"drawbox=x={char2_x+52}:y=882:w=42:h=10:color=0x111111:t=fill,"
+        f"drawbox=x={char2_x+45}:y=1190:w=12:h=165:color=0x222222:t=fill,"
+        f"drawbox=x={char2_x+92}:y=1190:w=12:h=165:color=0x222222:t=fill"
+    )
+
+    cmd = [
+        "ffmpeg", "-y",
+        "-f", "lavfi",
+        "-i", "color=c=0x87CEEB:s=1080x1920:d=1",
+        "-vf", vf,
+        "-frames:v", "1",
+        str(dest),
+    ]
+    subprocess.run(cmd, capture_output=True, text=True, check=True)
+
+
+def _try_gemini_imagen(scene_prompt: str, dest: Path) -> bool:
+    """Lớp dự phòng 2: Dùng Gemini Imagen API vẽ ảnh nếu Pollinations bị chặn."""
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return False
+    try:
+        client = genai.Client(api_key=api_key)
+        res = client.models.generate_images(
+            model="imagen-3.0-generate-002",
+            prompt=f"{STYLE_PROMPT}, {scene_prompt}",
+            config=types.GenerateImagesConfig(
+                number_of_images=1,
+                aspect_ratio="9:16",
+                output_mime_type="image/jpeg",
+            ),
+        )
+        if res.generated_images:
+            dest.write_bytes(res.generated_images[0].image.image_bytes)
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def download_scene_image(scene_prompt: str, dest: Path, seed: int, idx: int) -> None:
+    """Vẽ ảnh hoạt hình 9:16 với 3 lớp dự phòng để không bao giờ bị lỗi dừng giữa chừng."""
     full_prompt = f"{STYLE_PROMPT}, {scene_prompt}"
     encoded = urllib.parse.quote(full_prompt)
-    url = (
-        f"https://image.pollinations.ai/prompt/{encoded}"
-        f"?width=720&height=1280&seed={seed}&nologo=true&model=flux"
-    )
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-    )
-    for _ in range(2):
+    urls = [
+        f"https://image.pollinations.ai/prompt/{encoded}?width=720&height=1280&seed={seed}&nologo=true",
+        f"https://pollinations.ai/p/{encoded}?width=720&height=1280&seed={seed}&nologo=true",
+    ]
+    for url in urls:
         try:
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
                 img_bytes = resp.read()
-            if len(img_bytes) > 15_000:
+            if len(img_bytes) > 15_000 and img_bytes[:4] != b"<htm" and img_bytes[:5] != b"<!DOC":
                 dest.write_bytes(img_bytes)
-                return True
+                return
         except Exception:
-            time.sleep(2)
-    return False
+            time.sleep(1)
+
+    if _try_gemini_imagen(scene_prompt, dest):
+        print(f"   -> Cảnh {idx}: Đã vẽ bằng Gemini Imagen.", flush=True)
+        return
+
+    print(f"   -> Cảnh {idx}: Dịch vụ ảnh online tạm bận, dùng cảnh hoạt hình dựng sẵn.", flush=True)
+    _draw_procedural_cartoon_scene(dest, idx)
 
 
 async def _edge_tts_once(text: str, voice: str, out_path: Path) -> None:
@@ -302,7 +390,6 @@ def build_scenes_and_subtitles(story: dict) -> tuple[list[dict], float]:
         "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        # Chữ trắng (&H00FFFFFF), viền đen dày (&H00000000), in đậm, căn giữa dưới giống mẫu
         "Style: Default,DejaVu Sans,64,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,2,2,60,60,420,1",
         "",
         "[Events]",
@@ -310,7 +397,6 @@ def build_scenes_and_subtitles(story: dict) -> tuple[list[dict], float]:
     ]
 
     current_time = 0.0
-    last_good_img: Path | None = None
     base_seed = random.randint(1000, 99999)
 
     for idx, scene in enumerate(story["scenes"], start=1):
@@ -324,18 +410,11 @@ def build_scenes_and_subtitles(story: dict) -> tuple[list[dict], float]:
         create_scene_voice(text, audio_path)
         dur = get_media_duration(audio_path)
 
-        # Đảm bảo tổng video không vượt quá 178 giây (chuẩn Shorts 3 phút)
         if current_time + dur > MAX_VIDEO_SECONDS:
             print(f"-> Đã đạt giới hạn {MAX_VIDEO_SECONDS:.0f}s, dừng thêm cảnh.", flush=True)
             break
 
-        ok_img = download_scene_image(img_prompt, img_path, seed=base_seed + idx)
-        if ok_img:
-            last_good_img = img_path
-        elif last_good_img and last_good_img.exists():
-            img_path.write_bytes(last_good_img.read_bytes())
-        else:
-            raise RuntimeError(f"Không tải được ảnh AI cho cảnh {idx}.")
+        download_scene_image(img_prompt, img_path, seed=base_seed + idx, idx=idx)
 
         chunks = split_subtitle_chunks(text, max_words=7)
         total_words = max(len(text.split()), 1)
@@ -355,7 +434,7 @@ def build_scenes_and_subtitles(story: dict) -> tuple[list[dict], float]:
             "duration": dur,
         })
         current_time += dur
-        time.sleep(1.0)
+        time.sleep(0.5)
 
     SUBTITLE_FILE.write_text("\n".join(ass_lines) + "\n", encoding="utf-8")
     print(f"-> Hoàn tất {len(scenes_data)} cảnh, tổng thời lượng: {current_time:.1f}s", flush=True)
