@@ -2,7 +2,8 @@ name: Van Phong AI YouTube Auto
 
 on:
   schedule:
-    - cron: '0 0 * * *'
+    - cron: '30 4 * * *'   # 11:30 sáng giờ Việt Nam
+    - cron: '30 12 * * *'  # 19:30 tối giờ Việt Nam
   workflow_dispatch:
 
 permissions:
