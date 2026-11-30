@@ -11,21 +11,30 @@ from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-# ================== CẤU HÌNH NHANH ==================
-DURATION_SECONDS = 300          # Cắt đúng 5 phút (300 giây)
-SEARCH_QUERY = "xu hướng việt nam mới nhất 2026"
-PRIVACY_STATUS = "public"       # "public" (công khai) hoặc "unlisted" (không công khai)
+# ================== CẤU HÌNH NGÁCH STICKMAN SHORTS ==================
+CLIP_DOWNLOAD_SECONDS = 60      # Tải 60s gốc
+FINAL_SHORTS_SECONDS = 55       # Xuất tối đa 55s để YouTube luôn tính là Shorts
+PRIVACY_STATUS = "public"       # "public" hoặc "unlisted"
 TTS_VOICE = "vi-VN-NamMinhNeural"
 OUTPUT_DIR = "output"
 HISTORY_FILE = "uploaded_ids.txt"
 TOPICS_HISTORY_FILE = "posted_topics.json"
 
+# Bộ từ khóa xoay vòng đúng ngách Stickman hành động / hài hước
+STICKMAN_QUERIES = [
+    "stickman fight animation epic",
+    "stickman battle animation smooth",
+    "stickman funny animation short",
+    "stickman parkour action animation",
+    "stickman vs boss fight animation",
+    "stickman ninja fight animation",
+]
+
+# Chỉ giữ kênh chuẩn ngách hoạt hình Stickman (đã bỏ MrBeast, PewDiePie)
 FALLBACK_CHANNELS = [
     "UCbKWv2x9t6u8yZoB3KcPtnw",  # Alan Becker
-    "UCX6OQ3DkcsbYNE6H8uQQuVA",  # MrBeast
-    "UC-lHJZR3Gqxm24_Vd_AJ5Yw",  # PewDiePie
 ]
-# ====================================================
+# ====================================================================
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
@@ -109,28 +118,44 @@ def get_candidate_videos():
     candidates = []
     seen = set()
 
-    query = SEARCH_QUERY.strip() or "trending vietnam"
-    cmd = [
-        "yt-dlp",
-        "--js-runtimes", "node",
-        "--flat-playlist",
-        "--dump-single-json",
-        f"ytsearch15:{query}",
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode == 0 and res.stdout.strip():
-        try:
-            data = json.loads(res.stdout)
-            for item in data.get("entries", []):
-                vid = item.get("id")
-                title = item.get("title") or f"Video Xu Hướng {vid}"
-                duration = item.get("duration") or 0
-                if vid and len(vid) == 11 and vid not in uploaded and vid not in seen and (duration == 0 or duration >= 90):
-                    seen.add(vid)
-                    candidates.append({"id": vid, "title": title, "url": f"https://www.youtube.com/watch?v={vid}"})
-        except Exception:
-            pass
+    # Chọn ngẫu nhiên 2 từ khóa Stickman mỗi lần chạy để đa dạng nhưng vẫn đúng ngách
+    selected_queries = random.sample(STICKMAN_QUERIES, k=min(2, len(STICKMAN_QUERIES)))
+    for query in selected_queries:
+        print(f">> Đang tìm nguồn Stickman với từ khóa: {query}")
+        cmd = [
+            "yt-dlp",
+            "--js-runtimes", "node",
+            "--flat-playlist",
+            "--dump-single-json",
+            f"ytsearch12:{query}",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                data = json.loads(res.stdout)
+                for item in data.get("entries", []):
+                    vid = item.get("id")
+                    title = item.get("title") or f"Stickman Battle {vid}"
+                    duration = item.get("duration") or 0
+                    # Lọc video từ 35 giây đến 15 phút để đảm bảo là hoạt hình hành động chuẩn
+                    if (
+                        vid
+                        and len(vid) == 11
+                        and vid not in uploaded
+                        and vid not in seen
+                        and (duration == 0 or 35 <= duration <= 900)
+                    ):
+                        seen.add(vid)
+                        candidates.append({
+                            "id": vid,
+                            "title": title,
+                            "duration": duration,
+                            "url": f"https://www.youtube.com/watch?v={vid}",
+                        })
+            except Exception:
+                pass
 
+    # Nguồn dự phòng từ kênh Stickman chuẩn
     ns = {"atom": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
     for channel_id in FALLBACK_CHANNELS:
         try:
@@ -144,106 +169,122 @@ def get_candidate_videos():
                         vid = vid_el.text.strip()
                         if vid not in uploaded and vid not in seen:
                             seen.add(vid)
-                            title = title_el.text.strip() if title_el is not None else f"Video Hot {vid}"
-                            candidates.append({"id": vid, "title": title, "url": f"https://www.youtube.com/watch?v={vid}"})
+                            title = title_el.text.strip() if title_el is not None else f"Stickman Hot {vid}"
+                            candidates.append({
+                                "id": vid,
+                                "title": title,
+                                "duration": 120,
+                                "url": f"https://www.youtube.com/watch?v={vid}",
+                            })
         except Exception:
             continue
 
     random.shuffle(candidates)
     if not candidates:
-        raise RuntimeError("Không tìm thấy video ứng viên nào chưa đăng.")
+        raise RuntimeError("Không tìm thấy video Stickman nào chưa đăng.")
     return candidates
 
 
-def download_video_5min(video, raw_path, proxy):
+def download_video_clip(video, raw_path, proxy):
     url = video["url"]
     if os.path.exists(raw_path):
         os.remove(raw_path)
+
+    # Nếu video dài >= 85s thì bỏ qua 15s intro, cắt thẳng vào đoạn hành động
+    duration = video.get("duration") or 0
+    start_sec = 15 if duration >= 85 else 0
+    end_sec = start_sec + CLIP_DOWNLOAD_SECONDS
+    section_range = f"*{start_sec}-{end_sec}"
 
     has_cookies = os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 100
     cookie_args = ["--cookies", "cookies.txt"] if has_cookies else []
     proxy_args = ["--proxy", proxy] if proxy else []
 
     if has_cookies:
-        print(">> [1/3] Đang tải bằng yt-dlp + cookies.txt (client=web)...")
+        print(f">> [1/3] Đang tải đoạn {section_range} bằng yt-dlp + cookies.txt...")
         cmd_cookies = [
             "yt-dlp",
             "--js-runtimes", "node",
             *cookie_args,
             "--extractor-args", "youtube:player_client=web",
-            "--download-sections", f"*0-{DURATION_SECONDS}",
+            "--download-sections", section_range,
             "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
             "--merge-output-format", "mp4",
             "-o", raw_path,
             url,
         ]
-        if subprocess.run(cmd_cookies).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
+        if subprocess.run(cmd_cookies).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 200_000:
             return True
 
     if has_cookies and proxy:
-        print(f">> [2/3] Đang tải bằng yt-dlp + cookies.txt + proxy ({proxy.split('@')[-1]})...")
+        print(f">> [2/3] Đang tải đoạn {section_range} bằng cookies.txt + proxy...")
         cmd_both = [
             "yt-dlp",
             "--js-runtimes", "node",
             *cookie_args,
             *proxy_args,
             "--extractor-args", "youtube:player_client=web,mweb",
-            "--download-sections", f"*0-{DURATION_SECONDS}",
+            "--download-sections", section_range,
             "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
             "--merge-output-format", "mp4",
             "-o", raw_path,
             url,
         ]
-        if subprocess.run(cmd_both).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
+        if subprocess.run(cmd_both).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 200_000:
             return True
 
     if proxy:
-        print(f">> [3/3] Đang tải qua proxy ({proxy.split('@')[-1]})...")
+        print(f">> [3/3] Đang tải đoạn {section_range} qua proxy...")
         cmd_proxy = [
             "yt-dlp",
             "--js-runtimes", "node",
             *proxy_args,
             "--extractor-args", "youtube:player_client=android_vr,ios,web",
-            "--download-sections", f"*0-{DURATION_SECONDS}",
+            "--download-sections", section_range,
             "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
             "--merge-output-format", "mp4",
             "-o", raw_path,
             url,
         ]
-        if subprocess.run(cmd_proxy).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 500_000:
+        if subprocess.run(cmd_proxy).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 200_000:
             return True
 
     return False
 
 
-def sanitize_title(raw_title, fallback_title="Video Xu Huong 5 Phut"):
+def sanitize_title(raw_title, fallback_title="Trận Chiến Người Que Cực Đỉnh #shorts"):
     cleaned = re.sub(r"[\x00-\x1f\x7f<>]+", " ", str(raw_title or ""))
     cleaned = cleaned.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if not cleaned:
-        cleaned = re.sub(r"\s+", " ", str(fallback_title or "Video Xu Huong 5 Phut")).strip()
+        cleaned = fallback_title
+    if "#shorts" not in cleaned.lower():
+        cleaned = f"{cleaned[:82]} #shorts"
     return cleaned[:95]
 
 
 def generate_metadata_with_gemini(original_title):
     api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
-    safe_orig = sanitize_title(original_title, "Video Xu Huong")
+    safe_orig = re.sub(r"[\x00-\x1f\x7f<>]+", " ", str(original_title or "Stickman Fight")).strip()
     fallback = {
-        "title": sanitize_title(f"{safe_orig[:75]} | Bản Cắt 5 Phút Cực Cuốn"),
-        "description": f"Tổng hợp diễn biến hấp dẫn nhất trong 5 phút từ video đang gây bão: {safe_orig}\n\n#trending #xuhuong #videohay",
-        "tags": ["trending", "xu hướng", "video hot", "giải trí"],
-        "intro_hook": "Chào mừng các bạn quay trở lại! Đây là những diễn biến hấp dẫn và kịch tính nhất trong 5 phút của video đang gây bão hôm nay. Cùng xem ngay nhé!",
+        "title": sanitize_title(f"Người Que Đại Chiến Cực Mãn Nhãn | {safe_orig[:45]} #shorts"),
+        "description": (
+            f"Pha giao tranh cực đỉnh của các chiến binh người que! Đừng quên bấm Like và Đăng ký để xem thêm hoạt hình Stickman mỗi ngày.\n\n"
+            "#shorts #stickman #hoathinh #nguoique #animation"
+        ),
+        "tags": ["shorts", "stickman", "hoạt hình người que", "stickman fight", "animation", "hành động"],
+        "intro_hook": "Pha đối đầu người que này tốc độ đến mức bạn không dám chớp mắt đâu, xem hết cuối clip nhé!",
     }
     if not api_key:
         return fallback
 
     prompt = (
-        f'Dựa trên tiêu đề video YouTube đang xu hướng: "{safe_orig}". '
-        "Hãy trả về đúng 1 JSON hợp lệ (không thêm markdown) gồm 4 trường:\n"
-        '{"title": "Tiêu đề tiếng Việt giật gân, dưới 90 ký tự, không dùng ký tự < >", '
-        '"description": "Mô tả tiếng Việt ngắn gọn 3 dòng kèm hashtag", '
-        '"tags": ["tag1", "tag2", "tag3", "tag4", "tag5"], '
-        '"intro_hook": "Lời dẫn mở đầu tiếng Việt tự nhiên khoảng 25-35 từ để đọc bằng AI ở đầu video"}'
+        f'Dựa trên video hoạt hình Stickman có tiêu đề gốc: "{safe_orig}". '
+        "Hãy viết nội dung chuẩn YouTube Shorts tiếng Việt, trả về đúng 1 JSON hợp lệ (không thêm markdown) gồm 4 trường:\n"
+        '{"title": "Tiêu đề tiếng Việt ngắn gọn, kịch tính, gây tò mò cho video hoạt hình người que, dưới 65 ký tự, kết thúc bằng #shorts", '
+        '"description": "Mô tả tiếng Việt 2 dòng cuốn hút kèm hashtag #shorts #stickman #nguoique #hoathinh", '
+        '"tags": ["shorts", "stickman", "người que", "hoạt hình", "stickman fight", "animation"], '
+        '"intro_hook": "1 câu dẫn mở đầu tiếng Việt cực ngắn (15-20 từ), giọng hào hứng gây tò mò để giữ chân người xem trong 3 giây đầu"}'
     )
     try:
         r = requests.post(
@@ -273,24 +314,38 @@ def generate_metadata_with_gemini(original_title):
 
 async def create_voiceover(text, audio_path):
     import edge_tts
-    communicate = edge_tts.Communicate(text, TTS_VOICE)
+    # Tăng tốc độ đọc +10% cho hợp nhịp YouTube Shorts
+    communicate = edge_tts.Communicate(text, TTS_VOICE, rate="+10%")
     await communicate.save(audio_path)
 
 
-def edit_video_5min(raw_path, voice_path, final_path):
+def edit_video_shorts(raw_path, voice_path, final_path):
+    """
+    Dựng chuẩn YouTube Shorts 9:16 (1080x1920):
+    - Tự tạo nền mờ cho video ngang (xóa sạch viền đen).
+    - Tăng nhẹ tốc độ 1.05x + tăng tương phản/độ rực màu để cuốn mắt và tránh trùng hash.
+    - Trộn giọng hook tiếng Việt vào đầu video.
+    """
+    filter_complex = (
+        "[0:v]setpts=0.952*PTS,split=2[bg][fg];"
+        "[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,boxblur=25:5,eq=brightness=-0.12[bg_blur];"
+        "[fg]scale=1080:1920:force_original_aspect_ratio=decrease,setsar=1,eq=contrast=1.06:saturation=1.12[fg_scaled];"
+        "[bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2[v];"
+        "[0:a]atempo=1.05,volume=0.65[a0];"
+        "[1:a]volume=1.5[a1];"
+        "[a0][a1]amix=inputs=2:duration=first:dropout_transition=2[a]"
+    )
+
     cmd = [
         "ffmpeg", "-y",
         "-i", raw_path,
         "-i", voice_path,
-        "-t", str(DURATION_SECONDS),
-        "-filter_complex",
-        "[0:v]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,eq=contrast=1.03:saturation=1.05[v];"
-        "[0:a]volume=0.85[a0];"
-        "[1:a]volume=1.6[a1];"
-        "[a0][a1]amix=inputs=2:duration=first:dropout_transition=2[a]",
+        "-t", str(FINAL_SHORTS_SECONDS),
+        "-filter_complex", filter_complex,
         "-map", "[v]",
         "-map", "[a]",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-r", "30",
         "-c:a", "aac", "-b:a", "128k",
         "-movflags", "+faststart",
         final_path,
@@ -299,8 +354,8 @@ def edit_video_5min(raw_path, voice_path, final_path):
 
 
 def upload_to_youtube(youtube, video_path, meta):
-    safe_title = sanitize_title(meta.get("title"), "Video Xu Huong 5 Phut")
-    safe_desc = str(meta.get("description") or "Video tong hop hap dan.").strip()[:4900]
+    safe_title = sanitize_title(meta.get("title"), "Trận Chiến Người Que Cực Đỉnh #shorts")
+    safe_desc = str(meta.get("description") or "Hoạt hình Stickman cực cuốn! #shorts #stickman").strip()[:4900]
     safe_tags = [str(t).strip()[:30] for t in (meta.get("tags") or []) if str(t).strip()][:15]
 
     body = {
@@ -308,7 +363,7 @@ def upload_to_youtube(youtube, video_path, meta):
             "title": safe_title,
             "description": safe_desc,
             "tags": safe_tags,
-            "categoryId": "24",
+            "categoryId": "1",  # 1 = Film & Animation (đúng tệp hoạt hình)
         },
         "status": {
             "privacyStatus": PRIVACY_STATUS,
@@ -321,8 +376,8 @@ def upload_to_youtube(youtube, video_path, meta):
     while response is None:
         status, response = req.next_chunk()
         if status:
-            print(f"Đang đăng YouTube: {int(status.progress() * 100)}%")
-    print(f"ĐĂNG THÀNH CÔNG! Link: https://youtu.be/{response['id']}")
+            print(f"Đang đăng YouTube Shorts: {int(status.progress() * 100)}%")
+    print(f"ĐĂNG SHORTS THÀNH CÔNG! Link: https://youtube.com/shorts/{response['id']}")
     return response["id"]
 
 
@@ -331,17 +386,17 @@ def main():
     proxy = clean_proxy(os.environ.get("YT_PROXY", ""))
     youtube = get_youtube_service()
 
-    print("1. Đang quét danh sách video xu hướng trên YouTube...")
+    print("1. Đang quét danh sách hoạt hình Stickman trên YouTube...")
     candidates = get_candidate_videos()
 
     raw_path = os.path.join(OUTPUT_DIR, "raw_input.mp4")
     voice_path = os.path.join(OUTPUT_DIR, "intro_voice.mp3")
-    final_path = os.path.join(OUTPUT_DIR, "final_5min.mp4")
+    final_path = os.path.join(OUTPUT_DIR, "final_shorts.mp4")
 
     selected_video = None
-    for idx, video in enumerate(candidates[:6], start=1):
+    for idx, video in enumerate(candidates[:8], start=1):
         print(f"2. Thử video #{idx}: {video['title']} ({video['url']})")
-        if download_video_5min(video, raw_path, proxy):
+        if download_video_clip(video, raw_path, proxy):
             selected_video = video
             break
         print("-> Video này bị chặn tải, tự chuyển sang video tiếp theo...")
@@ -349,14 +404,14 @@ def main():
     if not selected_video:
         raise RuntimeError("Không tải được video nào. Hãy kiểm tra lại secret YT_COOKIES hoặc YT_PROXY.")
 
-    print("3. Đang tạo tiêu đề & lời dẫn AI...")
+    print("3. Đang tạo tiêu đề & câu hook Shorts bằng Gemini...")
     meta = generate_metadata_with_gemini(selected_video["title"])
     asyncio.run(create_voiceover(meta["intro_hook"], voice_path))
 
-    print("4. Đang dựng & cắt đúng 5 phút bằng FFmpeg...")
-    edit_video_5min(raw_path, voice_path, final_path)
+    print("4. Đang dựng chuẩn Shorts 9:16 (55 giây) bằng FFmpeg...")
+    edit_video_shorts(raw_path, voice_path, final_path)
 
-    print("5. Đang đăng lên kênh YouTube...")
+    print("5. Đang đăng lên kênh YouTube Shorts...")
     upload_to_youtube(youtube, final_path, meta)
     save_uploaded_id(selected_video["id"], selected_video["title"])
 
