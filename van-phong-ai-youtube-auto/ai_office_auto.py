@@ -94,7 +94,11 @@ def save_posted_topic(video_id, topic, title):
 
 def pick_fresh_topic():
     history = load_posted_topics()
-    used_topics = {str(item.get("topic", "")).lower().strip() for item in history}
+        used_topics = set()
+    for item in history:
+        val = (item.get("topic") or item.get("title") or "") if isinstance(item, dict) else str(item)
+        if val:
+            used_topics.add(val.lower().strip())
     candidates = []
 
     for rss_url in RSS_SOURCES:
