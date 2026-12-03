@@ -151,34 +151,44 @@ def generate_analysis_script(topic):
         "Yêu cầu tạo từ 9 đến 12 cảnh trong mảng scenes, mạch lạc từ Mở đầu gây tò mò -> Phân tích 3 luận điểm sắc bén -> Kết luận đắt giá."
     )
 
-    models = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.1-flash-lite"]
+    models = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.8-flash",
+        "gemini-3.7-flash",
+        "gemini-3.6-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
     last_err = None
-    for model in models:
-        for attempt in range(2):
-            try:
-                r = requests.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
-                    json={
-                        "contents": [{"parts": [{"text": prompt}]}],
-                        "generationConfig": {"responseMimeType": "application/json"},
-                    },
-                    timeout=45,
-                )
-                if r.status_code in (429, 500, 503):
-                    print(f"Model {model} đang bận ({r.status_code}), thử lại...")
-                    time.sleep(4)
-                    continue
-                if r.status_code == 404:
-                    break
-                r.raise_for_status()
-                raw_text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-                raw_text = raw_text.replace("```json", "").replace("```", "").strip()
-                data = json.loads(raw_text)
-                if isinstance(data.get("scenes"), list) and len(data["scenes"]) >= 4:
-                    return data
-            except Exception as e:
-                last_err = e
-                time.sleep(2)
+    for round_idx in range(2):
+        for model in models:
+            for attempt in range(2):
+                try:
+                    r = requests.post(
+                        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
+                        json={
+                            "contents": [{"parts": [{"text": prompt}]}],
+                            "generationConfig": {"responseMimeType": "application/json"},
+                        },
+                        timeout=45,
+                    )
+                    if r.status_code in (429, 500, 503):
+                        last_err = f"HTTP {r.status_code} ({model})"
+                        wait_s = 6 * (attempt + 1) + round_idx * 5
+                        print(f"Model {model} đang bận ({r.status_code}), đợi {wait_s}s...")
+                        time.sleep(wait_s)
+                        continue
+                    if r.status_code == 404:
+                        break
+                    r.raise_for_status()
+                    raw_text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+                    raw_text = raw_text.replace("```json", "").replace("```", "").strip()
+                    data = json.loads(raw_text)
+                    if isinstance(data.get("scenes"), list) and len(data["scenes"]) >= 4:
+                        return data
+                except Exception as e:
+                    last_err = e
+                    time.sleep(3)
     raise RuntimeError(f"Không gọi được Gemini sau nhiều lần thử: {last_err}")
 
 
