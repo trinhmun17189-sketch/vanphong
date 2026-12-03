@@ -94,7 +94,7 @@ def save_posted_topic(video_id, topic, title):
 
 def pick_fresh_topic():
     history = load_posted_topics()
-        used_topics = set()
+    used_topics = set()
     for item in history:
         val = (item.get("topic") or item.get("title") or "") if isinstance(item, dict) else str(item)
         if val:
@@ -335,7 +335,7 @@ def build_ass_subtitles(scenes_meta, ass_path):
         "[V4+ Styles]\n"
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        "Style: Default,Noto Sans,56,&H00FFFFFF,&H0000FFFF,&H000F172A,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,70,70,220,1\n\n"
+        "Style: Default,DejaVu Sans,56,&H00FFFFFF,&H0000FFFF,&H000F172A,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,70,70,220,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
@@ -350,7 +350,6 @@ def build_ass_subtitles(scenes_meta, ass_path):
     cur = 0.0
     for item in scenes_meta:
         dur = item["duration"]
-        # Chia câu dài thành từng cụm ngắn dễ đọc
         words = item["narration"].split()
         chunks = [" ".join(words[i:i + 9]) for i in range(0, len(words), 9)] or [item["narration"]]
         chunk_dur = dur / len(chunks)
@@ -380,7 +379,6 @@ def render_final_video(scenes_meta, ass_path, final_path):
         f0, f1 = item["frames"]
         clip_out = os.path.join(OUTPUT_DIR, f"clip_{idx:02d}.mp4")
 
-        # Tạo list luân phiên 2 khung hình mỗi 0.18s để nhân vật nhấp nhô & nói
         seq_file = os.path.join(OUTPUT_DIR, f"seq_{idx:02d}.txt")
         steps = max(2, int(math.ceil(dur / 0.18)))
         with open(seq_file, "w", encoding="utf-8") as sf:
