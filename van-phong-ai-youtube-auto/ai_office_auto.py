@@ -184,8 +184,31 @@ def generate_analysis_script(topic):
 
 async def synthesize_tts(text, out_audio):
     import edge_tts
-    communicate = edge_tts.Communicate(text, TTS_VOICE, rate="+8%")
-    await communicate.save(out_audio)
+    voices = [TTS_VOICE, "vi-VN-HoaiMyNeural"]
+    for voice in voices:
+        for attempt in range(2):
+            try:
+                communicate = edge_tts.Communicate(text, voice, rate="+8%")
+                await communicate.save(out_audio)
+                if os.path.exists(out_audio) and os.path.getsize(out_audio) > 1000:
+                    return
+            except Exception as e:
+                print(f"Edge TTS ({voice}) lỗi lần {attempt + 1}: {e}")
+                await asyncio.sleep(2)
+
+    # Dự phòng bằng Google TTS khi IP GitHub bị Edge TTS chặn
+    print("-> Chuyển sang giọng đọc dự phòng Google TTS...")
+    chunks = textwrap.wrap(text, width=180, break_long_words=False) or [text]
+    with open(out_audio, "wb") as f_out:
+        for chunk in chunks:
+            r = requests.get(
+                "https://translate.google.com/translate_tts",
+                params={"ie": "UTF-8", "q": chunk, "tl": "vi", "client": "tw-ob"},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=20,
+            )
+            r.raise_for_status()
+            f_out.write(r.content)
 
 
 def get_audio_duration(audio_path):
