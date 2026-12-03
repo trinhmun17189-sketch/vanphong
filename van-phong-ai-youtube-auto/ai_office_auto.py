@@ -1,60 +1,47 @@
 import os
 import re
 import json
+import math
 import random
+import textwrap
 import subprocess
 import asyncio
 import requests
 import xml.etree.ElementTree as ET
+from PIL import Image, ImageDraw, ImageFont
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload
 
-# ================== CẤU HÌNH NGÁCH STICKMAN SHORTS ==================
-CLIP_DOWNLOAD_SECONDS = 60      # Tải 60s gốc
-FINAL_SHORTS_SECONDS = 55       # Xuất tối đa 55s để YouTube luôn tính là Shorts
-PRIVACY_STATUS = "public"       # "public" hoặc "unlisted"
+# ================== CẤU HÌNH VIDEO PHÂN TÍCH 1-3 PHÚT ==================
+TARGET_MIN_SECONDS = 65        # Tối thiểu > 1 phút
+TARGET_MAX_SECONDS = 175       # Tối đa < 3 phút (an toàn cho Shorts 3 phút)
+VIDEO_WIDTH = 1080             # 1080x1920 cho Shorts 9:16 (hoặc đổi 1920x1080 cho video ngang)
+VIDEO_HEIGHT = 1920
+PRIVACY_STATUS = "public"      # "public" hoặc "unlisted"
 TTS_VOICE = "vi-VN-NamMinhNeural"
 OUTPUT_DIR = "output"
-HISTORY_FILE = "uploaded_ids.txt"
+BGM_DIR = "bgm"                # Thư mục chứa nhạc nền không bản quyền (.mp3/.wav) nếu có
 TOPICS_HISTORY_FILE = "posted_topics.json"
 
-# Bộ từ khóa xoay vòng đúng ngách Stickman hành động / hài hước
-STICKMAN_QUERIES = [
-    "stickman fight animation epic",
-    "stickman battle animation smooth",
-    "stickman funny animation short",
-    "stickman parkour action animation",
-    "stickman vs boss fight animation",
-    "stickman ninja fight animation",
+RSS_SOURCES = [
+    "https://vnexpress.net/rss/khoa-hoc.rss",
+    "https://vnexpress.net/rss/so-hoa.rss",
+    "https://vnexpress.net/rss/kinh-doanh.rss",
 ]
 
-# Chỉ giữ kênh chuẩn ngách hoạt hình Stickman (đã bỏ MrBeast, PewDiePie)
-FALLBACK_CHANNELS = [
-    "UCbKWv2x9t6u8yZoB3KcPtnw",  # Alan Becker
+FALLBACK_TOPICS = [
+    "Nghịch lý lựa chọn: Tại sao càng nhiều lựa chọn con người càng khó hạnh phúc?",
+    "Hiệu ứng Dunning-Kruger: Vì sao người biết ít thường tự tin hơn chuyên gia?",
+    "Quy luật 80/20 trong thực tế: 20% hành động tạo ra 80% kết quả như thế nào?",
+    "Bẫy chi phí chìm: Tại sao chúng ta biết lỗ nhưng vẫn cố đâm đầu vào?",
+    "Hiệu ứng mỏ neo giá: Cách siêu thị và thương hiệu điều khiển quyết định mua hàng của bạn",
+    "Tại sao thời gian trôi nhanh hơn khi bạn trưởng thành dưới góc nhìn não bộ?",
 ]
-# ====================================================================
+# =======================================================================
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-
-def setup_cookies():
-    """Xuất secret YT_COOKIES ra file cookies.txt nếu có."""
-    yt_cookies = (os.environ.get("YT_COOKIES") or "").strip()
-    if yt_cookies:
-        with open("cookies.txt", "w", encoding="utf-8") as f:
-            f.write(yt_cookies.replace("\r\n", "\n"))
-
-
-def clean_proxy(raw_proxy):
-    """Làm sạch tuyệt đối chuỗi proxy."""
-    if not raw_proxy:
-        return ""
-    cleaned = re.sub(r"[\r\n\t\"']", "", raw_proxy).strip().rstrip("/")
-    if cleaned and not cleaned.startswith(("http://", "https://", "socks4://", "socks5://")):
-        cleaned = "http://" + cleaned
-    return cleaned
 
 
 def get_youtube_service():
@@ -87,283 +74,380 @@ def get_youtube_service():
     return build("youtube", "v3", credentials=creds)
 
 
-def load_uploaded_ids():
-    if not os.path.exists(HISTORY_FILE):
-        return set()
-    with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-        return {line.strip() for line in f if line.strip()}
+def load_posted_topics():
+    if not os.path.exists(TOPICS_HISTORY_FILE):
+        return []
+    try:
+        with open(TOPICS_HISTORY_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
 
 
-def save_uploaded_id(video_id, title=""):
-    with open(HISTORY_FILE, "a", encoding="utf-8") as f:
-        f.write(f"{video_id}\n")
-
-    topics = []
-    if os.path.exists(TOPICS_HISTORY_FILE):
-        try:
-            with open(TOPICS_HISTORY_FILE, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-                if isinstance(loaded, list):
-                    topics = loaded
-        except Exception:
-            topics = []
-
-    topics.append({"id": video_id, "title": title})
+def save_posted_topic(video_id, topic, title):
+    topics = load_posted_topics()
+    topics.append({"id": video_id, "topic": topic, "title": title})
     with open(TOPICS_HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(topics, f, ensure_ascii=False, indent=2)
+        json.dump(topics[-200:], f, ensure_ascii=False, indent=2)
 
 
-def get_candidate_videos():
-    uploaded = load_uploaded_ids()
+def pick_fresh_topic():
+    history = load_posted_topics()
+    used_topics = {str(item.get("topic", "")).lower().strip() for item in history}
     candidates = []
-    seen = set()
 
-    # Chọn ngẫu nhiên 2 từ khóa Stickman mỗi lần chạy để đa dạng nhưng vẫn đúng ngách
-    selected_queries = random.sample(STICKMAN_QUERIES, k=min(2, len(STICKMAN_QUERIES)))
-    for query in selected_queries:
-        print(f">> Đang tìm nguồn Stickman với từ khóa: {query}")
-        cmd = [
-            "yt-dlp",
-            "--js-runtimes", "node",
-            "--flat-playlist",
-            "--dump-single-json",
-            f"ytsearch12:{query}",
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
-        if res.returncode == 0 and res.stdout.strip():
-            try:
-                data = json.loads(res.stdout)
-                for item in data.get("entries", []):
-                    vid = item.get("id")
-                    title = item.get("title") or f"Stickman Battle {vid}"
-                    duration = item.get("duration") or 0
-                    # Lọc video từ 35 giây đến 15 phút để đảm bảo là hoạt hình hành động chuẩn
-                    if (
-                        vid
-                        and len(vid) == 11
-                        and vid not in uploaded
-                        and vid not in seen
-                        and (duration == 0 or 35 <= duration <= 900)
-                    ):
-                        seen.add(vid)
-                        candidates.append({
-                            "id": vid,
-                            "title": title,
-                            "duration": duration,
-                            "url": f"https://www.youtube.com/watch?v={vid}",
-                        })
-            except Exception:
-                pass
-
-    # Nguồn dự phòng từ kênh Stickman chuẩn
-    ns = {"atom": "http://www.w3.org/2005/Atom", "yt": "http://www.youtube.com/xml/schemas/2015"}
-    for channel_id in FALLBACK_CHANNELS:
+    for rss_url in RSS_SOURCES:
         try:
-            r = requests.get(f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}", timeout=15)
+            r = requests.get(rss_url, timeout=15)
             if r.status_code == 200:
                 root = ET.fromstring(r.text)
-                for entry in root.findall("atom:entry", ns):
-                    vid_el = entry.find("yt:videoId", ns)
-                    title_el = entry.find("atom:title", ns)
-                    if vid_el is not None:
-                        vid = vid_el.text.strip()
-                        if vid not in uploaded and vid not in seen:
-                            seen.add(vid)
-                            title = title_el.text.strip() if title_el is not None else f"Stickman Hot {vid}"
-                            candidates.append({
-                                "id": vid,
-                                "title": title,
-                                "duration": 120,
-                                "url": f"https://www.youtube.com/watch?v={vid}",
-                            })
+                for item in root.findall("./channel/item")[:10]:
+                    title_el = item.find("title")
+                    desc_el = item.find("description")
+                    if title_el is not None and title_el.text:
+                        t = re.sub(r"<[^>]+>", "", title_el.text).strip()
+                        d = re.sub(r"<[^>]+>", "", desc_el.text or "").strip() if desc_el is not None else ""
+                        if t.lower() not in used_topics:
+                            candidates.append(f"{t} ({d[:160]})" if d else t)
         except Exception:
             continue
 
-    random.shuffle(candidates)
-    if not candidates:
-        raise RuntimeError("Không tìm thấy video Stickman nào chưa đăng.")
-    return candidates
+    if candidates:
+        return random.choice(candidates[:15])
+
+    unused_fallback = [t for t in FALLBACK_TOPICS if t.lower() not in used_topics]
+    return random.choice(unused_fallback or FALLBACK_TOPICS)
 
 
-def download_video_clip(video, raw_path, proxy):
-    url = video["url"]
-    if os.path.exists(raw_path):
-        os.remove(raw_path)
-
-    # Nếu video dài >= 85s thì bỏ qua 15s intro, cắt thẳng vào đoạn hành động
-    duration = video.get("duration") or 0
-    start_sec = 15 if duration >= 85 else 0
-    end_sec = start_sec + CLIP_DOWNLOAD_SECONDS
-    section_range = f"*{start_sec}-{end_sec}"
-
-    has_cookies = os.path.exists("cookies.txt") and os.path.getsize("cookies.txt") > 100
-    cookie_args = ["--cookies", "cookies.txt"] if has_cookies else []
-    proxy_args = ["--proxy", proxy] if proxy else []
-
-    if has_cookies:
-        print(f">> [1/3] Đang tải đoạn {section_range} bằng yt-dlp + cookies.txt...")
-        cmd_cookies = [
-            "yt-dlp",
-            "--js-runtimes", "node",
-            *cookie_args,
-            "--extractor-args", "youtube:player_client=web",
-            "--download-sections", section_range,
-            "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
-            "--merge-output-format", "mp4",
-            "-o", raw_path,
-            url,
-        ]
-        if subprocess.run(cmd_cookies).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 200_000:
-            return True
-
-    if has_cookies and proxy:
-        print(f">> [2/3] Đang tải đoạn {section_range} bằng cookies.txt + proxy...")
-        cmd_both = [
-            "yt-dlp",
-            "--js-runtimes", "node",
-            *cookie_args,
-            *proxy_args,
-            "--extractor-args", "youtube:player_client=web,mweb",
-            "--download-sections", section_range,
-            "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
-            "--merge-output-format", "mp4",
-            "-o", raw_path,
-            url,
-        ]
-        if subprocess.run(cmd_both).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 200_000:
-            return True
-
-    if proxy:
-        print(f">> [3/3] Đang tải đoạn {section_range} qua proxy...")
-        cmd_proxy = [
-            "yt-dlp",
-            "--js-runtimes", "node",
-            *proxy_args,
-            "--extractor-args", "youtube:player_client=android_vr,ios,web",
-            "--download-sections", section_range,
-            "-f", "18/best[height<=720][ext=mp4]/best[ext=mp4]",
-            "--merge-output-format", "mp4",
-            "-o", raw_path,
-            url,
-        ]
-        if subprocess.run(cmd_proxy).returncode == 0 and os.path.exists(raw_path) and os.path.getsize(raw_path) > 200_000:
-            return True
-
-    return False
-
-
-def sanitize_title(raw_title, fallback_title="Trận Chiến Người Que Cực Đỉnh #shorts"):
-    cleaned = re.sub(r"[\x00-\x1f\x7f<>]+", " ", str(raw_title or ""))
-    cleaned = cleaned.replace("“", '"').replace("”", '"').replace("‘", "'").replace("’", "'")
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    if not cleaned:
-        cleaned = fallback_title
-    if "#shorts" not in cleaned.lower():
-        cleaned = f"{cleaned[:82]} #shorts"
-    return cleaned[:95]
-
-
-def generate_metadata_with_gemini(original_title):
+def generate_analysis_script(topic):
     api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
-    safe_orig = re.sub(r"[\x00-\x1f\x7f<>]+", " ", str(original_title or "Stickman Fight")).strip()
-    fallback = {
-        "title": sanitize_title(f"Người Que Đại Chiến Cực Mãn Nhãn | {safe_orig[:45]} #shorts"),
-        "description": (
-            f"Pha giao tranh cực đỉnh của các chiến binh người que! Đừng quên bấm Like và Đăng ký để xem thêm hoạt hình Stickman mỗi ngày.\n\n"
-            "#shorts #stickman #hoathinh #nguoique #animation"
-        ),
-        "tags": ["shorts", "stickman", "hoạt hình người que", "stickman fight", "animation", "hành động"],
-        "intro_hook": "Pha đối đầu người que này tốc độ đến mức bạn không dám chớp mắt đâu, xem hết cuối clip nhé!",
-    }
     if not api_key:
-        return fallback
+        raise RuntimeError("Thiếu GEMINI_API_KEY để tự động biên kịch.")
 
     prompt = (
-        f'Dựa trên video hoạt hình Stickman có tiêu đề gốc: "{safe_orig}". '
-        "Hãy viết nội dung chuẩn YouTube Shorts tiếng Việt, trả về đúng 1 JSON hợp lệ (không thêm markdown) gồm 4 trường:\n"
-        '{"title": "Tiêu đề tiếng Việt ngắn gọn, kịch tính, gây tò mò cho video hoạt hình người que, dưới 65 ký tự, kết thúc bằng #shorts", '
-        '"description": "Mô tả tiếng Việt 2 dòng cuốn hút kèm hashtag #shorts #stickman #nguoique #hoathinh", '
-        '"tags": ["shorts", "stickman", "người que", "hoạt hình", "stickman fight", "animation"], '
-        '"intro_hook": "1 câu dẫn mở đầu tiếng Việt cực ngắn (15-20 từ), giọng hào hứng gây tò mò để giữ chân người xem trong 3 giây đầu"}'
+        f'Bạn là biên kịch kênh phân tích thông minh (phong cách súc tích, logic, dễ hiểu).\n'
+        f'Chủ đề thô: "{topic}"\n\n'
+        "Hãy viết một kịch bản video phân tích dài khoảng 1 phút 30 giây đến 2 phút 30 giây (tổng 260 đến 380 từ tiếng Việt).\n"
+        "Trả về ĐÚNG 1 JSON hợp lệ (không thêm markdown) theo cấu trúc:\n"
+        "{\n"
+        '  "title": "Tiêu đề tiếng Việt gây tò mò, dưới 70 ký tự, kết thúc bằng #shorts",\n'
+        '  "description": "Mô tả 2-3 dòng tóm tắt giá trị video kèm hashtag #shorts #phantich #kienthuc",\n'
+        '  "tags": ["shorts", "phân tích", "kiến thức", "tư duy", "khoa học"],\n'
+        '  "scenes": [\n'
+        "    {\n"
+        '      "narration": "Lời thoại cảnh này (20-38 từ). Cảnh 1 PHẢI là câu Hook 3 giây đầu cực cuốn, nêu nghịch lý hoặc con số bất ngờ.",\n'
+        '      "keyword": "TỪ KHÓA CHÍNH (3-6 từ viết hoa ngắn gọn hiện trên bảng)",\n'
+        '      "subtext": "1 dòng giải thích phụ ngắn dưới 10 từ",\n'
+        '      "pose": "Chọn 1 trong: explain, point_up, think, shock, chart, celebrate"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "Yêu cầu tạo từ 9 đến 12 cảnh trong mảng scenes, mạch lạc từ Mở đầu gây tò mò -> Phân tích 3 luận điểm sắc bén -> Kết luận đắt giá."
     )
-    try:
-        r = requests.post(
-            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}",
-            json={"contents": [{"parts": [{"text": prompt}]}]},
-            timeout=30,
-        )
-        r.raise_for_status()
-        text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-        text = text.replace("```json", "").replace("```", "").strip()
-        data = json.loads(text)
-        raw_t = data.get("title") or fallback["title"]
-        raw_d = str(data.get("description") or fallback["description"]).strip() or fallback["description"]
-        raw_tags = data.get("tags") if isinstance(data.get("tags"), list) else fallback["tags"]
-        clean_tags = [str(t).strip()[:30] for t in raw_tags if str(t).strip()][:15]
-        hook = str(data.get("intro_hook") or fallback["intro_hook"]).strip() or fallback["intro_hook"]
-        return {
-            "title": sanitize_title(raw_t, fallback["title"]),
-            "description": raw_d[:4900],
-            "tags": clean_tags or fallback["tags"],
-            "intro_hook": hook,
-        }
-    except Exception as e:
-        print(f"Cảnh báo Gemini lỗi, dùng metadata mặc định: {e}")
-        return fallback
+
+    r = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}",
+        json={
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json"},
+        },
+        timeout=45,
+    )
+    r.raise_for_status()
+    raw_text = r.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+    raw_text = raw_text.replace("```json", "").replace("```", "").strip()
+    data = json.loads(raw_text)
+
+    if not isinstance(data.get("scenes"), list) or len(data["scenes"]) < 4:
+        raise RuntimeError("Kịch bản AI trả về không đủ phân cảnh.")
+    return data
 
 
-async def create_voiceover(text, audio_path):
+async def synthesize_tts(text, out_audio):
     import edge_tts
-    # Tăng tốc độ đọc +10% cho hợp nhịp YouTube Shorts
-    communicate = edge_tts.Communicate(text, TTS_VOICE, rate="+10%")
-    await communicate.save(audio_path)
+    communicate = edge_tts.Communicate(text, TTS_VOICE, rate="+8%")
+    await communicate.save(out_audio)
 
 
-def edit_video_shorts(raw_path, voice_path, final_path):
-    """
-    Dựng chuẩn YouTube Shorts 9:16 (1080x1920):
-    - Tự tạo nền mờ cho video ngang (xóa sạch viền đen).
-    - Tăng nhẹ tốc độ 1.05x + tăng tương phản/độ rực màu để cuốn mắt và tránh trùng hash.
-    - Trộn giọng hook tiếng Việt vào đầu video.
-    """
-    filter_complex = (
-        "[0:v]setpts=0.952*PTS,split=2[bg][fg];"
-        "[bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,boxblur=25:5,eq=brightness=-0.12[bg_blur];"
-        "[fg]scale=1080:1920:force_original_aspect_ratio=decrease,setsar=1,eq=contrast=1.06:saturation=1.12[fg_scaled];"
-        "[bg_blur][fg_scaled]overlay=(W-w)/2:(H-h)/2[v];"
-        "[0:a]atempo=1.05,volume=0.65[a0];"
-        "[1:a]volume=1.5[a1];"
-        "[a0][a1]amix=inputs=2:duration=first:dropout_transition=2[a]"
+def get_audio_duration(audio_path):
+    res = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", audio_path],
+        capture_output=True, text=True, check=True,
+    )
+    return max(1.5, float(res.stdout.strip()))
+
+
+def load_font(size):
+    candidates = [
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size)
+    return ImageFont.load_default()
+
+
+def draw_stickman(draw, cx, cy, scale, pose="explain", mouth_open=False, bob_y=0):
+    """Vẽ nhân vật Stickman minh họa với các tư thế và biểu cảm khác nhau."""
+    cy = cy + bob_y
+    line_w = max(6, int(10 * scale))
+    white = (248, 250, 252)
+    accent = (56, 189, 248)
+    head_r = int(52 * scale)
+    head_y = cy - int(170 * scale)
+
+    # Đầu
+    draw.ellipse(
+        [cx - head_r, head_y - head_r, cx + head_r, head_y + head_r],
+        fill=(15, 23, 42), outline=white, width=line_w
     )
 
-    cmd = [
+    # Mắt
+    eye_y = head_y - int(8 * scale)
+    eye_dx = int(18 * scale)
+    eye_r = max(3, int(6 * scale))
+    if pose == "shock":
+        draw.ellipse([cx - eye_dx - eye_r - 3, eye_y - eye_r - 3, cx - eye_dx + eye_r + 3, eye_y + eye_r + 3], outline=accent, width=3)
+        draw.ellipse([cx + eye_dx - eye_r - 3, eye_y - eye_r - 3, cx + eye_dx + eye_r + 3, eye_y + eye_r + 3], outline=accent, width=3)
+    else:
+        draw.ellipse([cx - eye_dx - eye_r, eye_y - eye_r, cx - eye_dx + eye_r, eye_y + eye_r], fill=white)
+        draw.ellipse([cx + eye_dx - eye_r, eye_y - eye_r, cx + eye_dx + eye_r, eye_y + eye_r], fill=white)
+
+    # Miệng (đóng/mở để tạo hiệu ứng đang nói)
+    mouth_y = head_y + int(20 * scale)
+    if mouth_open:
+        draw.ellipse([cx - int(14 * scale), mouth_y - int(8 * scale), cx + int(14 * scale), mouth_y + int(12 * scale)], fill=accent)
+    else:
+        draw.line([(cx - int(14 * scale), mouth_y), (cx + int(14 * scale), mouth_y)], fill=white, width=max(3, int(5 * scale)))
+
+    # Thân
+    neck_y = head_y + head_r
+    hip_y = neck_y + int(130 * scale)
+    draw.line([(cx, neck_y), (cx, hip_y)], fill=white, width=line_w)
+
+    # Tay theo tư thế
+    sh_y = neck_y + int(22 * scale)
+    if pose == "point_up":
+        draw.line([(cx, sh_y), (cx - int(75 * scale), sh_y - int(40 * scale)), (cx - int(115 * scale), sh_y - int(120 * scale))], fill=accent, width=line_w)
+        draw.line([(cx, sh_y), (cx + int(60 * scale), sh_y + int(45 * scale)), (cx + int(40 * scale), sh_y + int(90 * scale))], fill=white, width=line_w)
+    elif pose == "think":
+        draw.line([(cx, sh_y), (cx - int(55 * scale), sh_y + int(40 * scale)), (cx - int(25 * scale), head_y + int(35 * scale))], fill=white, width=line_w)
+        draw.line([(cx, sh_y), (cx + int(60 * scale), sh_y + int(50 * scale)), (cx + int(20 * scale), sh_y + int(85 * scale))], fill=white, width=line_w)
+    elif pose == "shock":
+        draw.line([(cx, sh_y), (cx - int(75 * scale), sh_y - int(35 * scale)), (cx - int(65 * scale), head_y)], fill=accent, width=line_w)
+        draw.line([(cx, sh_y), (cx + int(75 * scale), sh_y - int(35 * scale)), (cx + int(65 * scale), head_y)], fill=accent, width=line_w)
+    elif pose == "celebrate":
+        draw.line([(cx, sh_y), (cx - int(70 * scale), sh_y - int(80 * scale))], fill=accent, width=line_w)
+        draw.line([(cx, sh_y), (cx + int(70 * scale), sh_y - int(80 * scale))], fill=accent, width=line_w)
+    elif pose == "chart":
+        draw.line([(cx, sh_y), (cx - int(90 * scale), sh_y - int(70 * scale))], fill=accent, width=line_w)
+        draw.line([(cx, sh_y), (cx + int(65 * scale), sh_y + int(55 * scale))], fill=white, width=line_w)
+    else:  # explain
+        draw.line([(cx, sh_y), (cx - int(75 * scale), sh_y + int(15 * scale)), (cx - int(105 * scale), sh_y - int(25 * scale))], fill=white, width=line_w)
+        draw.line([(cx, sh_y), (cx + int(70 * scale), sh_y + int(30 * scale)), (cx + int(95 * scale), sh_y + int(5 * scale))], fill=white, width=line_w)
+
+    # Chân
+    draw.line([(cx, hip_y), (cx - int(45 * scale), hip_y + int(105 * scale))], fill=white, width=line_w)
+    draw.line([(cx, hip_y), (cx + int(45 * scale), hip_y + int(105 * scale))], fill=white, width=line_w)
+
+
+def render_scene_frames(scene_idx, total_scenes, scene, out_dir):
+    """Vẽ 2 khung hình (miệng đóng/mở + nhún nhẹ) cho mỗi phân cảnh."""
+    font_title = load_font(64)
+    font_sub = load_font(40)
+    font_badge = load_font(30)
+
+    pose = scene.get("pose", "explain")
+    keyword = str(scene.get("keyword", "PHÂN TÍCH")).upper()
+    subtext = str(scene.get("subtext", ""))
+
+    frame_paths = []
+    for f_idx, (mouth_open, bob_y) in enumerate([(False, 0), (True, -8)]):
+        img = Image.new("RGB", (VIDEO_WIDTH, VIDEO_HEIGHT), (15, 23, 42))
+        draw = ImageDraw.Draw(img)
+
+        # Lưới nền hiện đại
+        for gx in range(0, VIDEO_WIDTH, 90):
+            draw.line([(gx, 0), (gx, VIDEO_HEIGHT)], fill=(24, 34, 56), width=2)
+        for gy in range(0, VIDEO_HEIGHT, 90):
+            draw.line([(0, gy), (VIDEO_WIDTH, gy)], fill=(24, 34, 56), width=2)
+
+        # Thanh tiến trình phía trên
+        progress_w = int((VIDEO_WIDTH - 120) * ((scene_idx + 1) / max(1, total_scenes)))
+        draw.rounded_rectangle([60, 70, VIDEO_WIDTH - 60, 86], radius=8, fill=(30, 41, 59))
+        draw.rounded_rectangle([60, 70, 60 + progress_w, 86], radius=8, fill=(56, 189, 248))
+
+        # Nhãn phần
+        draw.rounded_rectangle([60, 120, 290, 175], radius=24, fill=(30, 58, 138))
+        draw.text((175, 147), f"PHẦN {scene_idx + 1}/{total_scenes}", font=font_badge, fill=(186, 230, 253), anchor="mm")
+
+        # Bảng phân tích trung tâm (nửa trên màn hình)
+        card_top, card_bottom = 220, 920
+        draw.rounded_rectangle([60, card_top, VIDEO_WIDTH - 60, card_bottom], radius=36, fill=(30, 41, 59), outline=(56, 189, 248), width=4)
+
+        wrapped_kw = textwrap.wrap(keyword, width=18)
+        y_cursor = card_top + 130
+        for line in wrapped_kw[:3]:
+            draw.text((VIDEO_WIDTH // 2, y_cursor), line, font=font_title, fill=(248, 250, 252), anchor="mm")
+            y_cursor += 86
+
+        if subtext:
+            wrapped_sub = textwrap.wrap(subtext, width=28)
+            y_cursor += 30
+            for line in wrapped_sub[:3]:
+                draw.text((VIDEO_WIDTH // 2, y_cursor), line, font=font_sub, fill=(148, 163, 184), anchor="mm")
+                y_cursor += 54
+
+        # Vẽ minh họa biểu đồ nhỏ nếu pose là chart
+        if pose == "chart":
+            bars = [90, 140, 200, 270]
+            bx = 270
+            for i, bh in enumerate(bars):
+                color = (56, 189, 248) if i == len(bars) - 1 else (71, 85, 105)
+                draw.rounded_rectangle([bx, 840 - bh, bx + 90, 840], radius=10, fill=color)
+                bx += 140
+
+        # Nhân vật Stickman dẫn chuyện ở nửa dưới
+        draw_stickman(draw, cx=VIDEO_WIDTH // 2, cy=1350, scale=1.35, pose=pose, mouth_open=mouth_open, bob_y=bob_y)
+
+        p = os.path.join(out_dir, f"scene_{scene_idx:02d}_f{f_idx}.png")
+        img.save(p)
+        frame_paths.append(p)
+
+    return frame_paths
+
+
+def build_ass_subtitles(scenes_meta, ass_path):
+    """Tạo file phụ đề .ass hiển thị chữ tiếng Việt rõ nét ở phần dưới."""
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        f"PlayResX: {VIDEO_WIDTH}\n"
+        f"PlayResY: {VIDEO_HEIGHT}\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        "Style: Default,Noto Sans,56,&H00FFFFFF,&H0000FFFF,&H000F172A,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,2,70,70,220,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+
+    def fmt_ts(sec):
+        h = int(sec // 3600)
+        m = int((sec % 3600) // 60)
+        s = sec % 60
+        return f"{h}:{m:02d}:{s:05.2f}"
+
+    lines = [header]
+    cur = 0.0
+    for item in scenes_meta:
+        dur = item["duration"]
+        # Chia câu dài thành từng cụm ngắn dễ đọc
+        words = item["narration"].split()
+        chunks = [" ".join(words[i:i + 9]) for i in range(0, len(words), 9)] or [item["narration"]]
+        chunk_dur = dur / len(chunks)
+        for ch in chunks:
+            lines.append(f"Dialogue: 0,{fmt_ts(cur)},{fmt_ts(cur + chunk_dur)},Default,,0,0,0,,{ch}\n")
+            cur += chunk_dur
+
+    with open(ass_path, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+
+
+def pick_royalty_free_bgm():
+    if os.path.isdir(BGM_DIR):
+        files = [os.path.join(BGM_DIR, f) for f in os.listdir(BGM_DIR) if f.lower().endswith((".mp3", ".wav", ".m4a"))]
+        if files:
+            return random.choice(files)
+    return None
+
+
+def render_final_video(scenes_meta, ass_path, final_path):
+    """Dựng từng cảnh (2 ảnh luân phiên tạo cảm giác nói) rồi ghép lại với phụ đề & nhạc nền."""
+    clip_paths = []
+    concat_list_path = os.path.join(OUTPUT_DIR, "concat.txt")
+
+    for idx, item in enumerate(scenes_meta):
+        dur = item["duration"]
+        f0, f1 = item["frames"]
+        clip_out = os.path.join(OUTPUT_DIR, f"clip_{idx:02d}.mp4")
+
+        # Tạo list luân phiên 2 khung hình mỗi 0.18s để nhân vật nhấp nhô & nói
+        seq_file = os.path.join(OUTPUT_DIR, f"seq_{idx:02d}.txt")
+        steps = max(2, int(math.ceil(dur / 0.18)))
+        with open(seq_file, "w", encoding="utf-8") as sf:
+            for s in range(steps):
+                sf.write(f"file '{os.path.abspath(f0 if s % 2 == 0 else f1)}'\n")
+                sf.write("duration 0.18\n")
+            sf.write(f"file '{os.path.abspath(f0)}'\n")
+
+        subprocess.run([
+            "ffmpeg", "-y",
+            "-f", "concat", "-safe", "0", "-i", seq_file,
+            "-i", item["audio"],
+            "-t", f"{dur:.3f}",
+            "-vf", f"scale={VIDEO_WIDTH}:{VIDEO_HEIGHT},fps=30,format=yuv420p",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+            "-c:a", "aac", "-b:a", "128k",
+            clip_out,
+        ], check=True)
+        clip_paths.append(clip_out)
+
+    with open(concat_list_path, "w", encoding="utf-8") as cf:
+        for cp in clip_paths:
+            cf.write(f"file '{os.path.abspath(cp)}'\n")
+
+    merged_raw = os.path.join(OUTPUT_DIR, "merged_raw.mp4")
+    subprocess.run([
         "ffmpeg", "-y",
-        "-i", raw_path,
-        "-i", voice_path,
-        "-t", str(FINAL_SHORTS_SECONDS),
-        "-filter_complex", filter_complex,
-        "-map", "[v]",
-        "-map", "[a]",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-r", "30",
-        "-c:a", "aac", "-b:a", "128k",
-        "-movflags", "+faststart",
-        final_path,
-    ]
+        "-f", "concat", "-safe", "0", "-i", concat_list_path,
+        "-c", "copy",
+        merged_raw,
+    ], check=True)
+
+    bgm_file = pick_royalty_free_bgm()
+    ass_escaped = ass_path.replace("\\", "/").replace(":", "\\:")
+
+    if bgm_file:
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", merged_raw,
+            "-stream_loop", "-1", "-i", bgm_file,
+            "-t", str(TARGET_MAX_SECONDS),
+            "-filter_complex", f"[0:v]ass='{ass_escaped}'[v];[0:a]volume=1.15[a0];[1:a]volume=0.10[a1];[a0][a1]amix=inputs=2:duration=first[a]",
+            "-map", "[v]", "-map", "[a]",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+            final_path,
+        ]
+    else:
+        cmd = [
+            "ffmpeg", "-y",
+            "-i", merged_raw,
+            "-t", str(TARGET_MAX_SECONDS),
+            "-vf", f"ass='{ass_escaped}'",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+            "-c:a", "copy", "-movflags", "+faststart",
+            final_path,
+        ]
     subprocess.run(cmd, check=True)
 
 
-def upload_to_youtube(youtube, video_path, meta):
-    safe_title = sanitize_title(meta.get("title"), "Trận Chiến Người Que Cực Đỉnh #shorts")
-    safe_desc = str(meta.get("description") or "Hoạt hình Stickman cực cuốn! #shorts #stickman").strip()[:4900]
-    safe_tags = [str(t).strip()[:30] for t in (meta.get("tags") or []) if str(t).strip()][:15]
+def upload_to_youtube(youtube, video_path, script_data):
+    title = str(script_data.get("title") or "Phân Tích Thú Vị Mỗi Ngày #shorts")[:95]
+    desc = str(script_data.get("description") or "Video phân tích tự động #shorts #phantich").strip()[:4900]
+    tags = [str(t).strip()[:30] for t in (script_data.get("tags") or []) if str(t).strip()][:15]
 
     body = {
         "snippet": {
-            "title": safe_title,
-            "description": safe_desc,
-            "tags": safe_tags,
-            "categoryId": "1",  # 1 = Film & Animation (đúng tệp hoạt hình)
+            "title": title,
+            "description": desc,
+            "tags": tags,
+            "categoryId": "27",  # 27 = Education (Giáo dục & Phân tích)
         },
         "status": {
             "privacyStatus": PRIVACY_STATUS,
@@ -376,44 +460,50 @@ def upload_to_youtube(youtube, video_path, meta):
     while response is None:
         status, response = req.next_chunk()
         if status:
-            print(f"Đang đăng YouTube Shorts: {int(status.progress() * 100)}%")
-    print(f"ĐĂNG SHORTS THÀNH CÔNG! Link: https://youtube.com/shorts/{response['id']}")
+            print(f"Đang đăng YouTube: {int(status.progress() * 100)}%")
+    print(f"ĐĂNG THÀNH CÔNG! Link: https://youtube.com/watch?v={response['id']}")
     return response["id"]
 
 
 def main():
-    setup_cookies()
-    proxy = clean_proxy(os.environ.get("YT_PROXY", ""))
     youtube = get_youtube_service()
 
-    print("1. Đang quét danh sách hoạt hình Stickman trên YouTube...")
-    candidates = get_candidate_videos()
+    print("1. Đang chọn chủ đề phân tích mới...")
+    topic = pick_fresh_topic()
+    print(f"-> Chủ đề: {topic}")
 
-    raw_path = os.path.join(OUTPUT_DIR, "raw_input.mp4")
-    voice_path = os.path.join(OUTPUT_DIR, "intro_voice.mp3")
-    final_path = os.path.join(OUTPUT_DIR, "final_shorts.mp4")
+    print("2. Đang gọi Gemini biên kịch phân cảnh 1-3 phút...")
+    script_data = generate_analysis_script(topic)
 
-    selected_video = None
-    for idx, video in enumerate(candidates[:8], start=1):
-        print(f"2. Thử video #{idx}: {video['title']} ({video['url']})")
-        if download_video_clip(video, raw_path, proxy):
-            selected_video = video
-            break
-        print("-> Video này bị chặn tải, tự chuyển sang video tiếp theo...")
+    scenes_meta = []
+    total_duration = 0.0
+    total_scenes = len(script_data["scenes"])
 
-    if not selected_video:
-        raise RuntimeError("Không tải được video nào. Hãy kiểm tra lại secret YT_COOKIES hoặc YT_PROXY.")
+    print(f"3. Đang tạo giọng đọc & vẽ nhân vật Stickman cho {total_scenes} cảnh...")
+    for idx, scene in enumerate(script_data["scenes"]):
+        audio_path = os.path.join(OUTPUT_DIR, f"voice_{idx:02d}.mp3")
+        asyncio.run(synthesize_tts(scene["narration"], audio_path))
+        dur = get_audio_duration(audio_path) + 0.25
+        frames = render_scene_frames(idx, total_scenes, scene, OUTPUT_DIR)
+        scenes_meta.append({
+            "narration": scene["narration"],
+            "audio": audio_path,
+            "duration": dur,
+            "frames": frames,
+        })
+        total_duration += dur
 
-    print("3. Đang tạo tiêu đề & câu hook Shorts bằng Gemini...")
-    meta = generate_metadata_with_gemini(selected_video["title"])
-    asyncio.run(create_voiceover(meta["intro_hook"], voice_path))
+    print(f"-> Tổng thời lượng dự kiến: {total_duration:.1f} giây")
+    ass_path = os.path.join(OUTPUT_DIR, "subtitles.ass")
+    build_ass_subtitles(scenes_meta, ass_path)
 
-    print("4. Đang dựng chuẩn Shorts 9:16 (55 giây) bằng FFmpeg...")
-    edit_video_shorts(raw_path, voice_path, final_path)
+    final_path = os.path.join(OUTPUT_DIR, "final_analysis.mp4")
+    print("4. Đang render video hoàn chỉnh bằng FFmpeg...")
+    render_final_video(scenes_meta, ass_path, final_path)
 
-    print("5. Đang đăng lên kênh YouTube Shorts...")
-    upload_to_youtube(youtube, final_path, meta)
-    save_uploaded_id(selected_video["id"], selected_video["title"])
+    print("5. Đang đăng lên kênh YouTube...")
+    vid_id = upload_to_youtube(youtube, final_path, script_data)
+    save_posted_topic(vid_id, topic, script_data.get("title", ""))
 
 
 if __name__ == "__main__":
