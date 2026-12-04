@@ -200,7 +200,7 @@ def fetch_scene_artwork(visual_prompt, out_path):
     """Tạo ảnh minh họa chất lượng cao cho từng cảnh (Gemini Image -> Pollinations fallback)."""
     api_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     if api_key and visual_prompt:
-        for img_model in ["gemini-3.1-flash-image", "gemini-2.5-flash-image"]:
+        for img_model in ["gemini-nano-banana-2.1", "gemini-3.1-flash-image", "gemini-2.5-flash-image"]:
             try:
                 r = requests.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{img_model}:generateContent?key={api_key}",
@@ -284,92 +284,144 @@ def load_font(size):
     return ImageFont.load_default()
 
 
+def _radial_sphere(size, base_rgb, highlight_rgb, shadow_rgb, light_offset=(-0.28, -0.28)):
+    """Tạo khối cầu 3D có ánh sáng, vùng tối, rim light và độ mịn cao."""
+    img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    px = img.load()
+    r = size / 2.0
+    lx = r + light_offset[0] * r
+    ly = r + light_offset[1] * r
+    max_d = math.hypot(r * 1.4, r * 1.4)
+
+    for y in range(size):
+        for x in range(size):
+            dx = x - r
+            dy = y - r
+            dist_center = math.hypot(dx, dy)
+            if dist_center <= r - 1:
+                dl = math.hypot(x - lx, y - ly) / max_d
+                t = min(1.0, max(0.0, dl * 1.25))
+                if t < 0.35:
+                    k = t / 0.35
+                    c = [int(highlight_rgb[i] * (1 - k) + base_rgb[i] * k) for i in range(3)]
+                else:
+                    k = (t - 0.35) / 0.65
+                    c = [int(base_rgb[i] * (1 - k) + shadow_rgb[i] * k) for i in range(3)]
+
+                edge_ratio = dist_center / r
+                if edge_ratio > 0.86:
+                    rim = (edge_ratio - 0.86) / 0.14
+                    c[0] = min(255, int(c[0] + 45 * rim))
+                    c[1] = min(255, int(c[1] + 90 * rim))
+                    c[2] = min(255, int(c[2] + 130 * rim))
+
+                alpha = 255
+                if dist_center > r - 2.2:
+                    alpha = int(255 * max(0.0, (r - dist_center) / 1.2))
+                px[x, y] = (c[0], c[1], c[2], alpha)
+    return img
+
+
 def draw_pro_stickman_sprite(pose="explain", mouth_open=False, out_path=None):
-    """Vẽ nhân vật Stickman chất lượng cao (khử răng cưa 2x, nền trong suốt, có hào quang và đạo cụ)."""
-    W, H = 560, 620
-    S = 2  # Supersampling 2x để đường nét cực mịn
+    """Vẽ nhân vật 3D phong cách Pixar/Robot có đổ bóng khối cầu và ánh sáng phản chiếu."""
+    W, H = 460, 360
+    S = 2
     img = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
+    cx = (W * S) // 2
+    cy = int(H * S * 0.42)
 
-    cx, cy = (W * S) // 2, int(H * S * 0.62)
-    scale = 1.15 * S
-    line_w = int(13 * scale)
-    white = (248, 250, 252, 255)
-    cyan = (56, 189, 248, 255)
-    amber = (251, 191, 36, 255)
-    dark_bg = (15, 23, 42, 255)
-
-    head_r = int(58 * scale)
-    head_y = cy - int(185 * scale)
-
-    # Hào quang nhẹ sau đầu
+    # Hào quang 3D phía sau
     glow = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
-    gdraw = ImageDraw.Draw(glow)
-    gdraw.ellipse([cx - head_r * 1.8, head_y - head_r * 1.8, cx + head_r * 1.8, head_y + head_r * 1.8], fill=(56, 189, 248, 45))
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=28))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse([cx - 240, cy - 210, cx + 240, cy + 230], fill=(14, 165, 233, 60))
+    glow = glow.filter(ImageFilter.GaussianBlur(radius=42))
     img = Image.alpha_composite(img, glow)
+
+    # Vẽ tay phía sau thân để nối khớp mượt mà
     draw = ImageDraw.Draw(img)
+    hand = _radial_sphere(78, (226, 232, 240), (255, 255, 255), (100, 116, 139))
+    joint = _radial_sphere(42, (59, 130, 246), (147, 197, 253), (29, 78, 216))
 
-    # Đầu + viền dày
-    draw.ellipse([cx - head_r, head_y - head_r, cx + head_r, head_y + head_r], fill=dark_bg, outline=white, width=line_w)
-
-    # Mắt & Lông mày biểu cảm
-    eye_y = head_y - int(6 * scale)
-    eye_dx = int(20 * scale)
-    eye_r = int(7 * scale)
-    if pose == "shock":
-        draw.ellipse([cx - eye_dx - eye_r - 6, eye_y - eye_r - 6, cx - eye_dx + eye_r + 6, eye_y + eye_r + 6], outline=amber, width=6)
-        draw.ellipse([cx + eye_dx - eye_r - 6, eye_y - eye_r - 6, cx + eye_dx + eye_r + 6, eye_y + eye_r + 6], outline=amber, width=6)
-    elif pose == "think":
-        draw.line([(cx - eye_dx - 14, eye_y - 18), (cx - eye_dx + 14, eye_y - 12)], fill=cyan, width=6)
-        draw.line([(cx + eye_dx - 14, eye_y - 24), (cx + eye_dx + 14, eye_y - 24)], fill=cyan, width=6)
-        draw.ellipse([cx - eye_dx - eye_r, eye_y - eye_r, cx - eye_dx + eye_r, eye_y + eye_r], fill=white)
-        draw.ellipse([cx + eye_dx - eye_r, eye_y - eye_r, cx + eye_dx + eye_r, eye_y + eye_r], fill=white)
-    else:
-        draw.ellipse([cx - eye_dx - eye_r, eye_y - eye_r, cx - eye_dx + eye_r, eye_y + eye_r], fill=white)
-        draw.ellipse([cx + eye_dx - eye_r, eye_y - eye_r, cx + eye_dx + eye_r, eye_y + eye_r], fill=white)
-
-    # Miệng
-    mouth_y = head_y + int(22 * scale)
-    if mouth_open:
-        draw.rounded_rectangle([cx - int(16 * scale), mouth_y - int(8 * scale), cx + int(16 * scale), mouth_y + int(14 * scale)], radius=12, fill=cyan)
-    else:
-        draw.arc([cx - int(18 * scale), mouth_y - int(8 * scale), cx + int(18 * scale), mouth_y + int(12 * scale)], start=10, end=170, fill=white, width=7)
-
-    # Thân
-    neck_y = head_y + head_r
-    hip_y = neck_y + int(125 * scale)
-    draw.line([(cx, neck_y), (cx, hip_y)], fill=white, width=line_w, joint="curve")
-
-    # Tay + Đạo cụ
-    sh_y = neck_y + int(24 * scale)
     if pose == "point_up":
-        px, py = cx - int(115 * scale), sh_y - int(115 * scale)
-        draw.line([(cx, sh_y), (cx - int(75 * scale), sh_y - int(35 * scale)), (px, py)], fill=cyan, width=line_w, joint="curve")
-        draw.line([(px, py), (px - int(35 * scale), py - int(55 * scale))], fill=amber, width=8)  # Que chỉ sáng
-        draw.line([(cx, sh_y), (cx + int(55 * scale), sh_y + int(45 * scale)), (cx + int(35 * scale), sh_y + int(85 * scale))], fill=white, width=line_w, joint="curve")
-    elif pose == "think":
-        draw.line([(cx, sh_y), (cx - int(55 * scale), sh_y + int(40 * scale)), (cx - int(22 * scale), head_y + int(38 * scale))], fill=white, width=line_w, joint="curve")
-        draw.line([(cx, sh_y), (cx + int(55 * scale), sh_y + int(50 * scale)), (cx + int(18 * scale), sh_y + int(85 * scale))], fill=white, width=line_w, joint="curve")
-        # Bóng đèn ý tưởng
-        bx, by = cx + int(88 * scale), head_y - int(45 * scale)
-        draw.ellipse([bx - 22, by - 22, bx + 22, by + 22], fill=amber)
+        draw.line([(cx - 110, cy + 145), (cx - 190, cy + 55), (cx - 175, cy - 45)], fill=(37, 99, 235, 255), width=34)
+        img.paste(joint, (cx - 211, cy + 34), joint)
     elif pose == "shock":
-        draw.line([(cx, sh_y), (cx - int(75 * scale), sh_y - int(30 * scale)), (cx - int(65 * scale), head_y)], fill=amber, width=line_w, joint="curve")
-        draw.line([(cx, sh_y), (cx + int(75 * scale), sh_y - int(30 * scale)), (cx + int(65 * scale), head_y)], fill=amber, width=line_w, joint="curve")
+        draw.line([(cx - 110, cy + 145), (cx - 195, cy + 40), (cx - 175, cy - 35)], fill=(37, 99, 235, 255), width=34)
+        draw.line([(cx + 110, cy + 145), (cx + 195, cy + 40), (cx + 175, cy - 35)], fill=(37, 99, 235, 255), width=34)
+        img.paste(joint, (cx - 216, cy + 19), joint)
+        img.paste(joint, (cx + 174, cy + 19), joint)
     elif pose == "celebrate":
-        draw.line([(cx, sh_y), (cx - int(75 * scale), sh_y - int(85 * scale))], fill=cyan, width=line_w)
-        draw.line([(cx, sh_y), (cx + int(75 * scale), sh_y - int(85 * scale))], fill=cyan, width=line_w)
-    elif pose == "chart":
-        draw.line([(cx, sh_y), (cx - int(90 * scale), sh_y - int(65 * scale))], fill=cyan, width=line_w)
-        draw.line([(cx, sh_y), (cx + int(70 * scale), sh_y + int(45 * scale))], fill=white, width=line_w)
-    else:  # explain
-        draw.line([(cx, sh_y), (cx - int(75 * scale), sh_y + int(15 * scale)), (cx - int(105 * scale), sh_y - int(25 * scale))], fill=white, width=line_w, joint="curve")
-        draw.line([(cx, sh_y), (cx + int(75 * scale), sh_y + int(25 * scale)), (cx + int(100 * scale), sh_y - int(10 * scale))], fill=cyan, width=line_w, joint="curve")
+        draw.line([(cx - 110, cy + 145), (cx - 185, cy - 40)], fill=(37, 99, 235, 255), width=34)
+        draw.line([(cx + 110, cy + 145), (cx + 185, cy - 40)], fill=(37, 99, 235, 255), width=34)
+    else:
+        draw.line([(cx - 110, cy + 145), (cx - 175, cy + 110)], fill=(37, 99, 235, 255), width=32)
+        draw.line([(cx + 110, cy + 145), (cx + 175, cy + 110)], fill=(37, 99, 235, 255), width=32)
 
-    # Chân đứng vững
-    draw.line([(cx, hip_y), (cx - int(42 * scale), hip_y + int(95 * scale))], fill=white, width=line_w)
-    draw.line([(cx, hip_y), (cx + int(42 * scale), hip_y + int(95 * scale))], fill=white, width=line_w)
+    # Thân 3D
+    torso = _radial_sphere(320, (37, 99, 235), (96, 165, 250), (15, 23, 42), (-0.25, -0.3))
+    torso = torso.resize((320, 270), Image.LANCZOS)
+    img.paste(torso, (cx - 160, cy + 85), torso)
+
+    draw = ImageDraw.Draw(img)
+    draw.arc([cx - 88, cy + 75, cx + 88, cy + 150], start=10, end=170, fill=(56, 189, 248, 255), width=11)
+
+    # Bóng đổ dưới cằm
+    chin_shadow = Image.new("RGBA", (W * S, H * S), (0, 0, 0, 0))
+    cd = ImageDraw.Draw(chin_shadow)
+    cd.ellipse([cx - 100, cy + 68, cx + 100, cy + 135], fill=(5, 10, 20, 145))
+    chin_shadow = chin_shadow.filter(ImageFilter.GaussianBlur(radius=15))
+    img = Image.alpha_composite(img, chin_shadow)
+
+    # Đầu 3D
+    head_sz = 256
+    head = _radial_sphere(head_sz, (226, 232, 240), (255, 255, 255), (100, 116, 139), (-0.32, -0.32))
+    img.paste(head, (cx - head_sz // 2, cy - head_sz // 2 - 20), head)
+
+    # Tai nghe 3D
+    ear_l = _radial_sphere(66, (56, 189, 248), (186, 230, 253), (12, 74, 110))
+    ear_r = _radial_sphere(66, (56, 189, 248), (186, 230, 253), (12, 74, 110))
+    img.paste(ear_l, (cx - head_sz // 2 - 22, cy - 52), ear_l)
+    img.paste(ear_r, (cx + head_sz // 2 - 44, cy - 52), ear_r)
+
+    # Mặt kính đen bóng 3D
+    draw = ImageDraw.Draw(img)
+    vx1, vy1, vx2, vy2 = cx - 94, cy - 78, cx + 94, cy + 46
+    draw.rounded_rectangle([vx1, vy1, vx2, vy2], radius=50, fill=(10, 15, 28, 255), outline=(56, 189, 248, 220), width=5)
+    draw.arc([vx1 + 14, vy1 + 8, vx2 - 14, vy1 + 48], start=195, end=345, fill=(255, 255, 255, 75), width=5)
+
+    # Đôi mắt 3D có ánh sáng phản chiếu
+    eye_y = cy - 24
+    for ex in [cx - 38, cx + 38]:
+        ew, eh = (22, 28) if pose != "shock" else (26, 32)
+        eye_col = (251, 191, 36, 255) if pose == "shock" else (56, 189, 248, 255)
+        draw.ellipse([ex - ew, eye_y - eh, ex + ew, eye_y + eh], fill=eye_col)
+        draw.ellipse([ex - 9, eye_y - 14, ex + 4, eye_y - 2], fill=(255, 255, 255, 245))
+        draw.ellipse([ex + 5, eye_y + 7, ex + 12, eye_y + 14], fill=(255, 255, 255, 190))
+
+    # Miệng LED
+    my = cy + 18
+    if mouth_open:
+        draw.rounded_rectangle([cx - 22, my - 9, cx + 22, my + 13], radius=11, fill=(56, 189, 248, 255))
+        draw.rounded_rectangle([cx - 12, my - 4, cx + 12, my + 7], radius=5, fill=(224, 242, 254, 255))
+    else:
+        draw.arc([cx - 22, my - 9, cx + 22, my + 11], start=15, end=165, fill=(56, 189, 248, 255), width=6)
+
+    # Bàn tay 3D & đạo cụ nổi phía trước
+    if pose == "point_up":
+        img.paste(hand, (cx - 214, cy - 88), hand)
+        draw.line([(cx - 175, cy - 85), (cx - 175, cy - 165)], fill=(251, 191, 36, 255), width=11)
+        img.paste(hand, (cx + 120, cy + 125), hand)
+    elif pose == "think":
+        img.paste(hand, (cx - 95, cy + 25), hand)
+        bulb = _radial_sphere(62, (251, 191, 36), (254, 243, 199), (180, 83, 9))
+        img.paste(bulb, (cx + 150, cy - 120), bulb)
+        img.paste(hand, (cx + 120, cy + 125), hand)
+    elif pose in ("shock", "celebrate"):
+        img.paste(hand, (cx - 214, cy - 75), hand)
+        img.paste(hand, (cx + 136, cy - 75), hand)
+    else:
+        img.paste(hand, (cx - 205, cy + 95), hand)
+        img.paste(hand, (cx + 127, cy + 95), hand)
 
     img = img.resize((W, H), Image.LANCZOS)
     if out_path:
@@ -466,7 +518,7 @@ def build_ass_subtitles(scenes_meta, ass_path):
         "[V4+ Styles]\n"
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        "Style: Default,DejaVu Sans,52,&H00FFFFFF,&H0000FFFF,&H00090D18,&HC0090D18,-1,0,0,0,100,100,0,0,1,5,2,2,70,170,480,1\n\n"
+        "Style: Default,DejaVu Sans,52,&H00FFFFFF,&H0000FFFF,&H00090D18,&HC0090D18,-1,0,0,0,100,100,0,0,1,5,2,2,70,170,425,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
@@ -527,7 +579,7 @@ def render_final_video(scenes_meta, ass_path, final_path):
         filter_c = (
             f"[0:v]scale=1160:2062,zoompan=z='min(zoom+0.0005,1.06)':d={frames_count}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={VIDEO_WIDTH}x{VIDEO_HEIGHT}:fps=30[bg];"
             f"[1:v]fps=30,format=rgba[sp];"
-            f"[bg][sp]overlay=x='(W-w)/2-70':y='1060+10*sin(t*5)':shortest=1,format=yuv420p[v]"
+            f"[bg][sp]overlay=x='(W-w)/2-55':y='1030+10*sin(t*5)':shortest=1,format=yuv420p[v]"
         )
 
         subprocess.run([
