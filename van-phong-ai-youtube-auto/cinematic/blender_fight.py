@@ -6,7 +6,7 @@ from mathutils import Vector
 
 # ==========================================
 # CINEMATIC 3D FIGHT - PHASE 1
-# Blender procedural scene generator
+# Blender 5 compatible PNG rendering
 # ==========================================
 
 def get_arg(name, default):
@@ -18,7 +18,7 @@ def get_arg(name, default):
 
 
 OUTPUT = os.path.abspath(
-    get_arg("--output", "output/cinematic_preview.mp4")
+    get_arg("--output", "output/frames/frame_")
 )
 FRAMES = int(get_arg("--frames", "240"))
 WIDTH = int(get_arg("--width", "1280"))
@@ -113,7 +113,7 @@ def create_fighter(name, x, glow_material):
 
     objects = []
 
-    # Torso and core
+    # Torso
     objects.append(
         create_limb(
             name + "_TORSO",
@@ -124,6 +124,7 @@ def create_fighter(name, x, glow_material):
         )
     )
 
+    # Head
     objects.append(
         create_sphere(
             name + "_HEAD",
@@ -133,6 +134,7 @@ def create_fighter(name, x, glow_material):
         )
     )
 
+    # Energy core
     objects.append(
         create_sphere(
             name + "_CORE",
@@ -142,6 +144,7 @@ def create_fighter(name, x, glow_material):
         )
     )
 
+    # Hip
     objects.append(
         create_sphere(
             name + "_HIP",
@@ -219,7 +222,7 @@ def create_fighter(name, x, glow_material):
             )
         )
 
-    # Parent all fighter pieces to root
+    # Attach body parts to fighter root
     for obj in objects:
         obj.parent = root
         obj.matrix_parent_inverse = obj.matrix_world.inverted()
@@ -227,7 +230,7 @@ def create_fighter(name, x, glow_material):
     return root
 
 
-# Create two fighters
+# Create fighters
 fighter_blue = create_fighter(
     "AZURE",
     -1.65,
@@ -383,14 +386,16 @@ scene.render.resolution_x = WIDTH
 scene.render.resolution_y = HEIGHT
 scene.render.resolution_percentage = 100
 
+# Blender 5 compatible Eevee engine
 scene.render.engine = "BLENDER_EEVEE"
 
-scene.render.image_settings.file_format = "FFMPEG"
-scene.render.ffmpeg.format = "MPEG4"
-scene.render.ffmpeg.codec = "H264"
-scene.render.ffmpeg.constant_rate_factor = "HIGH"
-scene.render.ffmpeg.ffmpeg_preset = "GOOD"
+# Render PNG frames instead of using FFMPEG as an image format
+scene.render.image_settings.file_format = "PNG"
+scene.render.image_settings.color_mode = "RGB"
+scene.render.image_settings.color_depth = "8"
+scene.render.use_file_extension = True
 
+# Blender outputs frame_0001.png, frame_0002.png, etc.
 scene.render.filepath = OUTPUT
 
 scene.view_settings.view_transform = "AgX"
@@ -398,7 +403,7 @@ scene.view_settings.view_transform = "AgX"
 scene.render.threads_mode = "FIXED"
 scene.render.threads = 4
 
-# Render animation
+# Render animation frames
 bpy.ops.render.render(animation=True)
 
-print("CINEMATIC PREVIEW READY:", OUTPUT)
+print("CINEMATIC PNG FRAMES READY:", OUTPUT)
