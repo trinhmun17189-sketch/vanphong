@@ -1,0 +1,27 @@
+
+      - name: Render Fast Preview with Blender
+        working-directory: van-phong-ai-youtube-auto
+        run: |
+          mkdir -p output/frames
+          blender -b -t 4 \
+            --python cinematic/blender_fight.py -- \
+            --output output/frames/frame_ \
+            --frames 1 \
+            --width 480 \
+            --height 270
+
+      - name: Assemble Fast Preview MP4
+        working-directory: van-phong-ai-youtube-auto
+        run: |
+          ffmpeg -hide_banner -loglevel error -y \
+            -loop 1 \
+            -i output/frames/frame_0001.png \
+            -vf "zoompan=z='min(zoom+0.001,1.08)':d=72:s=640x360:fps=24,format=yuv420p" \
+            -t 3 \
+            -c:v libx264 \
+            -preset ultrafast \
+            -crf 28 \
+            -movflags +faststart \
+            output/cinematic_preview.mp4
+
+          test -s output/cinematic_preview.mp4
