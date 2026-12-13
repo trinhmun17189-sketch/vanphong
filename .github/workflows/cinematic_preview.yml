@@ -1,27 +1,61 @@
 
-      - name: Render Fast Preview with Blender
+name: Cinematic Stickman Preview
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Stickman branch
+        uses: actions/checkout@v4
+        with:
+          ref: cinematic-v1
+
+      - name: Install Blender and FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender ffmpeg libegl1 libgl1
+          blender --version
+
+      - name: Render animated stickmen
         working-directory: van-phong-ai-youtube-auto
         run: |
           mkdir -p output/frames
           blender -b -t 4 \
             --python cinematic/blender_fight.py -- \
             --output output/frames/frame_ \
-            --frames 1 \
+            --frames 120 \
             --width 480 \
             --height 270
 
-      - name: Assemble Fast Preview MP4
+      - name: Assemble MP4
         working-directory: van-phong-ai-youtube-auto
         run: |
           ffmpeg -hide_banner -loglevel error -y \
-            -loop 1 \
-            -i output/frames/frame_0001.png \
-            -vf "zoompan=z='min(zoom+0.001,1.08)':d=72:s=640x360:fps=24,format=yuv420p" \
-            -t 3 \
+            -framerate 24 \
+            -start_number 1 \
+            -i output/frames/frame_%04d.png \
+            -frames:v 120 \
             -c:v libx264 \
             -preset ultrafast \
             -crf 28 \
+            -pix_fmt yuv420p \
             -movflags +faststart \
             output/cinematic_preview.mp4
 
           test -s output/cinematic_preview.mp4
+
+      - name: Upload video
+        uses: actions/upload-artifact@v4
+        with:
+          name: stickman-fight-preview
+          path: van-phong-ai-youtube-auto/output/cinematic_preview.mp4
+          if-no-files-found: error
+          retention-days: 7
