@@ -1,64 +1,27 @@
 
-name: Cinematic 3D Preview
-
-on:
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-jobs:
-  render-preview:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-
-    steps:
-      - name: Checkout cinematic branch
-        uses: actions/checkout@v4
-        with:
-          ref: cinematic-v1
-
-      - name: Install Blender and FFmpeg
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y blender ffmpeg libegl1 libgl1
-          blender --version
-          ffmpeg -version
-
-      - name: Render PNG frames with Blender
+      - name: Render Fast Preview with Blender
         working-directory: van-phong-ai-youtube-auto
         run: |
           mkdir -p output/frames
-
           blender -b -t 4 \
             --python cinematic/blender_fight.py -- \
             --output output/frames/frame_ \
-            --frames 240 \
-            --width 1280 \
-            --height 720
+            --frames 1 \
+            --width 480 \
+            --height 270
 
-      - name: Assemble MP4 with FFmpeg
+      - name: Assemble Fast Preview MP4
         working-directory: van-phong-ai-youtube-auto
         run: |
           ffmpeg -hide_banner -loglevel error -y \
-            -framerate 24 \
-            -start_number 1 \
-            -i output/frames/frame_%04d.png \
-            -frames:v 240 \
+            -loop 1 \
+            -i output/frames/frame_0001.png \
+            -vf "zoompan=z='min(zoom+0.001,1.08)':d=72:s=640x360:fps=24,format=yuv420p" \
+            -t 3 \
             -c:v libx264 \
-            -preset veryfast \
-            -crf 20 \
-            -pix_fmt yuv420p \
+            -preset ultrafast \
+            -crf 28 \
             -movflags +faststart \
             output/cinematic_preview.mp4
 
           test -s output/cinematic_preview.mp4
-          ls -lh output/cinematic_preview.mp4
-
-      - name: Upload preview video
-        uses: actions/upload-artifact@v4
-        with:
-          name: cinematic-3d-preview
-          path: van-phong-ai-youtube-auto/output/cinematic_preview.mp4
-          if-no-files-found: error
-          retention-days: 7
