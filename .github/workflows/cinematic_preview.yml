@@ -1,64 +1,33 @@
-
-name: Cinematic 3D Preview
-
+name: Cinematic Stickman Preview
 on:
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
-  render-preview:
+  render:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-
+    timeout-minutes: 20
     steps:
-      - name: Checkout cinematic branch
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           ref: cinematic-v1
-
       - name: Install Blender and FFmpeg
         run: |
           sudo apt-get update
-          sudo apt-get install -y blender ffmpeg
-          blender --version
-          ffmpeg -version
-
-      - name: Render PNG frames with Blender
+          sudo apt-get install -y blender ffmpeg libegl1 libgl1
+      - name: Render stickman animation
         working-directory: van-phong-ai-youtube-auto
         run: |
           mkdir -p output/frames
-
-          blender -b -t 4 \
-            --python cinematic/blender_fight.py -- \
-            --output output/frames/frame_ \
-            --frames 240 \
-            --width 1280 \
-            --height 720
-
-      - name: Assemble MP4 with FFmpeg
+          blender -b -t 4 --python cinematic/blender_fight.py -- --output output/frames/frame_ --frames 120 --width 480 --height 270
+      - name: Encode MP4
         working-directory: van-phong-ai-youtube-auto
         run: |
-          ffmpeg -hide_banner -loglevel error -y \
-            -framerate 24 \
-            -start_number 1 \
-            -i output/frames/frame_%04d.png \
-            -frames:v 240 \
-            -c:v libx264 \
-            -preset veryfast \
-            -crf 20 \
-            -pix_fmt yuv420p \
-            -movflags +faststart \
-            output/cinematic_preview.mp4
-
+          ffmpeg -hide_banner -loglevel error -y -framerate 24 -start_number 1 -i output/frames/frame_%04d.png -frames:v 120 -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -movflags +faststart output/cinematic_preview.mp4
           test -s output/cinematic_preview.mp4
-          ls -lh output/cinematic_preview.mp4
-
-      - name: Upload preview video
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: cinematic-3d-preview
+          name: stickman-fight-preview
           path: van-phong-ai-youtube-auto/output/cinematic_preview.mp4
           if-no-files-found: error
           retention-days: 7
